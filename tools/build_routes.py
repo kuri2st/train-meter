@@ -153,7 +153,12 @@ def main():
 
     # 系統名 (+種別) ごとに、各路線の停車駅と、停車駅の並び (最も多くの路線・駅を通る route のもの)
     labels = {}    # 種別名 -> (路線ごとの停車駅, 並び)
-    for base, items in groups.items():
+    folded = []
+    for base, items in list(groups.items()):
+        items = fold_untyped(items)
+        if items is not groups[base]:
+            folded.append(base)
+            groups[base] = items
         typs = {t for t, _ in items}
         for typ in sorted(typs, key=lambda x: (x is not None, x or "")):
             label = base if len(typs) == 1 or typ is None else f"{base} {typ}"
@@ -164,6 +169,8 @@ def main():
                     per_line[lab].add(nm)
             longest = max(seqs, key=lambda s: (len({lab for lab, _ in s}), len(s)))
             labels[label] = (per_line, [tuple(x) for x in longest])
+    if folded:
+        print(f"  種別の書いていない route を各駅停車にまとめた系統 {len(folded)}: {folded}")
 
     # 手作りの系統 (OSM に無いもの。湘南新宿ラインの特別快速など)
     with open(ROUTES_MANUAL, encoding="utf-8") as f:
@@ -248,6 +255,30 @@ def main():
         json.dump(routes, f, ensure_ascii=False, separators=(",", ":"))
     print(f"出力: 種別のある路線 {len(out) - 1} (OSM {len(gen)}, 手作りに乗り入れ系統を追加 {len(replaced)}: {replaced})")
     print(f"  {OUT_TYPES} ({os.path.getsize(OUT_TYPES) / 1e3:.0f} kB), {OUT_ROUTES} ({os.path.getsize(OUT_ROUTES) / 1e3:.0f} kB)")
+
+
+LOCAL_TYPES = ("各駅停車", "普通")
+
+
+def fold_untyped(items):
+    """同じ系統に種別の書いていない route と各駅停車 (普通) の route があり、書いていない方が
+    各駅停車と同じ駅に止まる (各駅停車の並びの、書いていない方の両端の間の駅にすべて止まる) なら、
+    各駅停車にまとめる (横浜線: 「横浜線」東神奈川〜八王子 と「横浜線 各駅停車」桜木町〜八王子)。
+    まとめたら新しいリスト、まとめなければ items をそのまま返す"""
+    typs = {t for t, _ in items}
+    local = next((w for w in LOCAL_TYPES if w in typs), None)
+    if None not in typs or local is None:
+        return items
+    lseq = max((s for t, s in items if t == local), key=len)
+    lseq = [tuple(x) for x in lseq]
+    for t, s in items:
+        if t is not None:
+            continue
+        stops = {tuple(x) for x in s}
+        pos = [i for i, e in enumerate(lseq) if e in stops]
+        if len(pos) != len(stops) or set(lseq[min(pos): max(pos) + 1]) != stops:
+            return items
+    return [(local if t is None else t, s) for t, s in items]
 
 
 def kana_key(name):

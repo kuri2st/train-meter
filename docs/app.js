@@ -32,7 +32,13 @@ const STOPLINE_HOLD_MS = 10000;         // この時間止まった所を「最�
 const STOPLINE_R = 250;                 // その路線の駅 (ホーム) からこの距離以内なら、駅があるとみなす [m]
 const STOPLINE_COST = 3;                // 最後に止まった所に駅の無い路線を選びにくくする量
 const DIR_HEADING_V = 5;                // 進行方向が決まった後は、これより速いときだけ GPS の向きで逆にする [m/s]
-const DIR_FLIP_N = 3;                   // GPS の向きが今の進行方向と逆の測位がこの回数続いたら逆にする
+const FROZEN_SAME_M = 1;                // 前の測位からこれ未満しか動いていなければ、GPS が同じ位置を返しているとみなす [m]
+const FROZEN_JUMP_M = 50;              // GPS が同じ位置を返し続けたあと、これ以上先へ飛んだら固まっていたとみなす [m]
+const FROZEN_JUMP_V = 8;                // そのときの (飛んだ距離 / 固まっていた時間) の下限 [m/s] (大和 12。本当に止まった後の発車は 4 程度)
+const FROZEN_HOLD_V = 8;                // GPS の速度がこれより速かったのに同じ位置で急に 0 になったら、直前の速度を保つ [m/s]
+const FROZEN_HOLD_MS = 10000;           // 保つ長さの上限
+const STATION_COVER_MAX = 150;         // 駅のホームにかかる、これより短い名前の無いトンネルは駅舎とみなして除く [m]
+const DIR_FLIP_N = 3;                  // GPS の向きが今の進行方向と逆の測位がこの回数続いたら逆にする
 const HIST_MAX_SEC = 1800;
 
 const DEFAULTS = { logOn: false, histSec: 180, tnInside: true, tnExit: true, tnNext: true, tnSection: true };
@@ -119,11 +125,12 @@ async function loadData() {
         arr.push(pi * 1048576 + k);
       }
     }
-    return {
-      line: p.l, lon, lat, cd, len: cd[n - 1], loop: !!p.o,
-      st: p.s.map(([nm, s, a, b]) => ({ n: nm, s, a: a ?? s, b: b ?? s })),   // a〜b: 駅 (ホーム) の範囲
-      tn: p.t.map(([a, b, nm]) => ({ a, b, n: nm || null })),
-    };
+    const st = p.s.map(([nm, s, a, b]) => ({ n: nm, s, a: a ?? s, b: b ?? s }));   // a〜b: 駅 (ホーム) の範囲
+    // 駅のホームにかかる短い名前の無いトンネルは、線路の上の駅舎・駅ビル (八王子みなみ野・池袋の東武線など。
+    // OSM で tunnel=yes + covered=yes になっている) なので、トンネルとして扱わない
+    const tn = p.t.map(([a, b, nm]) => ({ a, b, n: nm || null }))
+      .filter((t) => t.n || t.b - t.a >= STATION_COVER_MAX || !st.some((x) => t.b >= x.a - 50 && t.a <= x.b + 50));
+    return { line: p.l, lon, lat, cd, len: cd[n - 1], loop: !!p.o, st, tn };
   });
   // 「路線|駅名」→ 駅の位置 (同じ路線で複数のパスにあるときは最初のもの)
   PATHS.forEach((P, pi) => {
@@ -150,11 +157,13 @@ const lineShow = (li) => showLabel(lineLabel(li));
 let ROUTES = {};
 const STATION_POS = new Map();
 
-/** 今の種別が運転系統ならその名前 (京浜東北線・根岸線 など)、そうでなければ null */
+/** 今の種別が運転系統ならその名前 (京浜東北線・根岸線 など)、そうでなければ null。
+ *  系統が今の路線を通るときだけ (手で作った東海道線の「普通」が、東北線の系統「普通」と名前だけ一致していた) */
 function currentRoute() {
   const T = lineTypes();
   const ty = currentType(T);
-  return ty && ROUTES[ty] ? ty : null;
+  if (!ty || !ROUTES[ty] || !PATHS[S.pi]) return null;
+  return routeLines(ty).has(PATHS[S.pi].line) ? ty : null;
 }
 
 /** 運転系統が通る正式路線 (line index の集合)。路線の当てはめで乗り換えを選びやすくするため */
@@ -165,11 +174,21 @@ function routeLines(name) {
   return r._lines;
 }
 
-/** 路線名の表示: 運転系統が決まっていれば系統名を大きく、正式名を小さく */
+/** 路線名の表示: 運転系統が決まっていれば愛称 (系統名) を大きく、正式名 (会社名なし) を小さく
+ *  (京浜東北線なら 大きく 京浜東北線、小さく 東海道本線)。決まっていなければ正式名 (会社名つき) を大きく */
 function lineDisplay(P) {
   if (!P) return { main: !S.running ? '路線未判定' : !S.lastFixAt ? '測位待ち…' : '線路の近くにいません', sub: '' };
   const r = currentRoute();
-  return r ? { main: r, sub: lineShow(P.line) } : { main: lineShow(P.line), sub: '' };
+  return r ? { main: routeNick(r), sub: lineShow(P.line).replace(/^\S+ /, '') } : { main: lineShow(P.line), sub: '' };
+}
+
+/** 直通でつないだ系統名 (京浜東北線・根岸線) は最初の系統名だけにする。
+ *  「・」で分けたどれもが「線」で終わり、2 つ目以降が路線名のときだけ (横須賀・総武快速線 はそのまま) */
+function routeNick(r) {
+  const parts = r.split('・');
+  if (parts.length > 1 && parts.every((p) => p.endsWith('線')) &&
+      parts.slice(1).some((p) => LINES.some((l) => l.n === p))) return parts[0];
+  return r;
 }
 
 /** 点の近くにあるパスを探し、パスごとに最も近い投影を返す */
@@ -231,6 +250,10 @@ const S = {
   stopLines: null,             // 最後に止まった所に駅のある路線 (line index の Set)。駅の無い所で止まったら空
   stopLinesAt: 0,              // stopLines を調べた停止 (slowSince)
   dirFlipN: 0,                 // GPS の向きが進行方向と逆だった測位が続いた回数
+  frozenAt: 0,                 // GPS が同じ位置を返し始めた時刻 (0 = 返していない)
+  frozenV: 0,                  // そのときの直前の生の速度 [m/s]
+  arrivedAt: 0,                // 最後に駅に着いたと判定した時刻
+  arrivedOff: false,           // そのとき止まった位置のずれを stopOffs に足したか
   typeLine: null,              // 種別を判定している路線 (line index)
   typeSel: null,               // 手動で選んだ種別 (null = 自動)
   typeCands: null,             // 自動判定: まだ可能性のある種別の配列
@@ -275,6 +298,32 @@ function onFix(fix) {
     const dist = Math.hypot((lon - f0.lon) * R_LON * cl, (lat - f0.lat) * R_LAT);
     const vPos = dist / ((t - f0.t) / 1000);
     if (dist > 2 * (accuracy + f0.acc) && vPos > 4 && v < vPos * 0.5) v = vPos;
+  }
+  // GPS が同じ位置・速度 0 を返し続けたあと急に先へ飛んだら、止まっていたのではなく GPS が固まっていた
+  // (小田急の大和の手前で 13 秒、精度 4 m のまま。飛んだ先は 159 m 先で時速 29 km)。
+  // 固まっている間は本当の停車と見分けられないので、飛んだ時点で、着いた判定を取り消し、速度を測った値に戻す
+  const moved = S.lastFix ? Math.hypot((lon - S.lastFix.lon) * R_LON * Math.cos(lat * Math.PI / 180), (lat - S.lastFix.lat) * R_LAT) : Infinity;
+  if (moved < FROZEN_SAME_M) {
+    if (!S.frozenAt) { S.frozenAt = S.lastFix.t; S.frozenV = S.vRaw.length ? S.vRaw[S.vRaw.length - 1] : 0; }
+    // 速く走っていたのに、同じ位置のまま急に 0 になった (時速 70 km から数秒で 0 など、ありえない変化) なら、しばらく直前の速度を保つ。
+    // 止まるときは GPS の速度が少しずつ下がってから 0 になるので、これには当たらない
+    // (移動距離からの速度は、止まった位置のせいで下がっていくので使わない)
+    if (!(fix.speed >= 0.3) && S.frozenV > FROZEN_HOLD_V && t - S.frozenAt < FROZEN_HOLD_MS) v = Math.max(v, S.speed);
+  } else if (S.frozenAt) {
+    const dur = (t - S.frozenAt) / 1000, jump = moved;
+    if (dur >= 3 && jump > Math.max(FROZEN_JUMP_M, 3 * accuracy) && jump / dur > FROZEN_JUMP_V) {
+      const sp = fix.speed;
+      v = sp != null && !Number.isNaN(sp) && sp > STOP_V ? sp : jump / dur;
+      // 固まっていた間の位置は移動距離からの速度にも使わない (残すと飛んだ距離で時速 120 km になった)
+      S.vRaw = []; S.fixes = [S.fixes[S.fixes.length - 1]]; S.noClampUntil = t + 3000; S.slowSince = 0;
+      if (S.stopSt && S.arrivedAt >= S.frozenAt) {
+        logEvent('arrive', S.stopSt.n, '取り消し (GPS が固まっていた)');
+        if (S.arrivedOff) S.stopOffs.pop();
+        S.stopSt = null;
+      }
+      logEvent('gps', '', `GPS が ${Math.round(dur)} 秒固まっていた (${Math.round(jump)} m 先へ)`);
+    }
+    S.frozenAt = 0;
   }
   const dtPrev = S.lastFixAt ? (t - S.lastFixAt) / 1000 : 0;
   // GPS が途切れている間にぽつんと届く精度の悪い測位 (屋根のある駅など) は速度が当てにならない。
@@ -410,7 +459,7 @@ function onFix(fix) {
 /** ブラウザでバックグラウンドから戻ったとき: 離れていた間の推定は当てにならないので測位からやり直す */
 function resetAfterGap() {
   S.lastFixAt = 0; S.lastFix = null; S.est = false;
-  S.vRaw = []; S.fixes = []; S.stopSt = null; S.slowSince = 0; S.passCheck = null; S.passOutside = false;
+  S.vRaw = []; S.fixes = []; S.stopSt = null; S.slowSince = 0; S.passCheck = null; S.passOutside = false; S.frozenAt = 0;
   S.afterGap = true;
   logEvent('gap', '', 'バックグラウンドから復帰');
 }
@@ -463,7 +512,9 @@ function updateStop(t) {
     if (!S.stopSt || S.stopSt.n !== best.n) {
       const off = (S.s - best.s) * (S.dir || 1);
       logEvent('arrive', best.n, `中心から ${Math.round(off)} m`);
-      if (S.dir !== 0 && Math.abs(off) <= STOP_OFF_MAX) S.stopOffs.push(off);
+      S.arrivedAt = t;
+      S.arrivedOff = S.dir !== 0 && Math.abs(off) <= STOP_OFF_MAX;
+      if (S.arrivedOff) S.stopOffs.push(off);
     }
     S.stopSt = { pi: S.pi, s: best.s, a: best.a, b: best.b, n: best.n };
     typeEvidence(best.n, true);
@@ -630,6 +681,16 @@ function stationsAhead(n) {
 }
 
 /** 進行方向の先にある駅を、止まる駅が n 個になるまで通過駅も含めて [{n, dist, stop}] */
+/** 進む向きに見た駅の中心までの距離。中心を過ぎても、止まるまで (止まれば stopSt で外れる) か
+ *  ホームの先端を STOP_MARGIN 過ぎるまでは、前方の駅 (距離 1 m) とする。前の方の車両に乗っていると
+ *  入線中に中心を過ぎ、止まる前に次の駅へ切り替わっていた (上りで止まる 20 秒前、時速 15〜36 km) */
+function aheadDist(st, s, dir) {
+  const d = (st.s - s) * dir;
+  if (d > 0) return d;
+  const far = st.b - st.a > 20 ? (dir > 0 ? st.b - st.s : st.s - st.a) : STOP_OFF_MAX;
+  return -d < far + STOP_MARGIN ? 1 : d;
+}
+
 function stationsAheadAll(n) {
   const P = PATHS[S.pi];
   if (!P || S.dir === 0) return [];
@@ -647,7 +708,7 @@ function stationsAheadAll(n) {
   // 今の路線は系統が離れる駅までにして、その先は系統の停車駅の並びで続ける
   const rc = routeContinuation(P);
   for (const st of list) {
-    const d = (st.s - S.s) * S.dir;
+    const d = aheadDist(st, S.s, S.dir);
     if (rc && d > rc.dEnd + 1) continue;
     push(st, d);
   }
@@ -688,11 +749,10 @@ function stationsAheadAll(n) {
     }
     off += Q.len; cur = lk.qi; exitEnd = 1 - lk.entry;
   }
-  if (stops >= n) return out;
-  // 止まる駅が足りなければ、別のパスの途中で分かれる・合流する線路もたどって探し直す
+  // 別のパスの途中で分かれる・合流する線路もたどって探し直す
   // (鶴見付近: 東海道線の本線のパスが品鶴線のパスの途中で切れ、川崎へ向かうパスがその途中から分かれている)。
-  // 分かれ方の判断で今まで出ていた駅が変わらないよう、最初に止まる駅が同じで止まる駅が増えるか、
-  // 最初に止まる駅がより近いときだけ使う (端どうしのつなぎで遠回りして、ずっと先の駅を出していた)
+  // 分かれ方の判断で今まで出ていた駅が変わらないよう、止まる駅を前から比べて、初めて違う駅が
+  // より近いか、違う駅が無く止まる駅が増えるときだけ使う (端どうしのつなぎで遠回りして、ずっと先の駅を出していた)
   const nm2 = new Set();
   if (here != null) nm2.add(S.stopSt.n);
   const alt = [];
@@ -702,28 +762,37 @@ function stationsAheadAll(n) {
     alt.push({ n: a.n, dist: a.dist, stop: a.stop });
     if (a.stop) altStops++;
   }
-  const f0 = out.find((a) => a.stop), f1 = alt.find((a) => a.stop);
-  if (!f1) return out;
-  if (!f0 || f1.dist < f0.dist - 1) return alt;
-  return altStops > stops && f1.n === f0.n ? alt : out;
+  const s0 = out.filter((a) => a.stop), s1 = alt.filter((a) => a.stop);
+  for (let i = 0; i < Math.min(s0.length, s1.length); i++) {
+    if (s0[i].n === s1[i].n) continue;
+    if (i === 0) return s1[0].dist < s0[0].dist - 1 ? alt : out;
+    // 途中から違う (ある駅の次が A か B か) なら、直前の同じ駅から見てずっと近いときだけ
+    const c = s0[i - 1].dist;
+    return s1[i].dist - c < (s0[i].dist - c) * MID_RATIO ? alt : out;
+  }
+  return s1.length > s0.length ? alt : out;
 }
 
 /** パス pi を s0 から dir の向きに進んだときの駅 [{n, dist, stop, d}] (dist は off から数える)。
  *  パスを出たら続くパスへ移る。行き先が複数あるときは止まる駅が近い方、同じなら止まる駅が多い方 */
 const ROUTE_DEPTH = 3;
+let MID_RATIO = 0.35;   // 途中で分かれる方を選ぶのは、分かれた点から最初に止まる駅までが、そのまま進む方のこの割合未満のとき
 function routeAhead(pi, s0, dir, off, depth, seen, names, need) {
   const P = PATHS[pi];
   const own = [], nm = new Set(names);
   for (const st of dir > 0 ? P.st : [...P.st].reverse()) {
-    const d = (st.s - s0) * dir;
+    const d = depth === 0 ? aheadDist(st, s0, dir) : (st.s - s0) * dir;
     // 今いるパスは前方の駅だけ。乗り移った先は、乗り移った点にある駅も含める
     if ((depth === 0 ? d <= 0 : d < -1) || nm.has(st.n)) continue;
     nm.add(st.n);
     own.push({ n: st.n, dist: off + Math.max(0, d), stop: stopsAt(st.n), d });
   }
   const count = (l) => l.reduce((k, a) => k + (a.stop ? 1 : 0), 0);
-  if (count(own) >= need || depth >= ROUTE_DEPTH) return own;
-  const firstStop = (l) => { const a = l.find((x) => x.stop); return a ? a.dist : Infinity; };
+  if (depth >= ROUTE_DEPTH || need <= 0) return own;
+  // 止まる駅がこのパスだけで足りても、need 番目に止まる駅より手前で分かれる線路は調べる
+  // (このパスだけで必要な数の駅がそろっても、途中で分かれる別の線路の方が実際の経路のことがある)
+  const ownStops = own.filter((a) => a.stop);
+  const reach = ownStops.length >= need ? ownStops[need - 1].d : Infinity;
   // 最初に止まる駅が別の駅なら近い方。同じ駅 (スイッチバックの早岐・藤沢で、そのまま進む線路と折り返す線路) なら
   // 止まる駅が多い方 (そのまま進む方は駅の先で行き止まりになる)
   const better = (a, b) => {
@@ -740,17 +809,19 @@ function routeAhead(pi, s0, dir, off, depth, seen, names, need) {
     return head.concat(routeAhead(o.qi, o.sQ, o.dQ, off + o.dP + o.gap, depth + 1,
       new Set([...seen, o.qi]), hn, need - count(head)));
   };
-  const tr = pathTransitions(pi, s0, dir).filter((o) => !seen.has(o.qi));
+  const tr = pathTransitions(pi, s0, dir).filter((o) => !seen.has(o.qi) && o.dP < reach);
+  if (!tr.length) return own;
   let best = own;
   for (const o of tr) if (!o.mid) { const l = via(o); if (better(l, best)) best = l; }
-  // 途中で分かれるパスは、分かれた方が止まる駅がずっと近い (そのまま進む方の 6 割未満) ときだけ選ぶ
+  // 途中で分かれるパスは、分かれた点から見て、分かれた方が止まる駅がずっと近い (MID_RATIO) ときだけ選ぶ
   // (鶴見付近: 東海道線の本線のパスが品鶴線のパスの途中で切れ、川崎へ向かうパスがその途中から分かれている。
   //  そのまま品鶴線を進むと 品川 まで止まる駅が無い)。どちらにも進めるので、近さに差が無ければそのまま進む方
-  const straight = firstStop(best);
+  const firstAfter = (l, at) => { const a = l.find((x) => x.stop && x.dist > at + 1); return a ? a.dist - at : Infinity; };
   for (const o of tr) {
     if (!o.mid) continue;
-    const l = via(o), f = firstStop(l);
-    if (f < straight * 0.6 && f < firstStop(best)) best = l;
+    const at = off + o.dP;
+    const l = via(o), f = firstAfter(l, at), straight = firstAfter(best, at);
+    if (f < straight * MID_RATIO) best = l;
   }
   return best;
 }
@@ -1327,7 +1398,7 @@ function start() {
   S.running = true;
   S.lastFixAt = 0; S.lastSeenAt = 0;   // 前回の測位を引きずらず「測位待ち」から始める
   S.stopOffs = [];                     // 止まる位置のずれは乗る車両で変わるので乗車ごと
-  S.stopLines = null; S.stopLinesAt = 0;
+  S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false;
   $('startBtn').textContent = '停止';
   logStart();
   if (SIM) { requestWakeLock(); startSim(SIM); return; }
