@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v29';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v31';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 到着予想で使う減速度 [m/s^2]
@@ -29,6 +29,10 @@ const STOP_MARGIN = 40;                 // 駅 (ホーム) の範囲からこの
 const STOP_RADIUS = 200;                // 範囲の無い古いデータ用: 駅の中心からの距離 [m] (+ GPS 精度)
 const LINE_KEEP_M = 50;                 // 今の路線がこの距離 (か GPS 精度の 2.5 倍) 以内にある間は、並走する別の路線へ乗り換えない [m]
 const STOP_OFF_MAX = 150;               // 止まった位置の駅の中心からのずれとして使う上限 [m]
+const WALK_M = 60;                      // 止まったまま、止まった所からこれ以上離れたら歩いて乗り換えたとみなす [m]
+const WALK_ACC = 20;                    // 歩いたかどうかは GPS 精度がこれ以下のときだけ見る [m]
+const WALK_END_V = 8;                   // これを超えたら列車で走り出した (歩いているのではない) [m/s]
+const WALK_MAX_V = 3;                   // これを超えたら歩きではなく列車が動いた (止まった所を置き直す) [m/s]
 const STOPLINE_HOLD_MS = 10000;         // この時間止まった所を「最後に止まった所」とし、そこに駅のある路線を調べる
 const STOPLINE_R = 250;                 // その路線の駅 (ホーム) からこの距離以内なら、駅があるとみなす [m]
 const STOPLINE_COST = 3;                // 最後に止まった所に駅の無い路線を選びにくくする量
@@ -87,6 +91,29 @@ function rebuildTypes() {
 }
 const GRID = new Map();
 const cellKey = (ix, iy) => ix * 100000 + iy;
+// 上下線が分かれた区間のもう一方の線 { pi, lon, lat, s }。位置の当てはめだけに使い、線上の位置はパスの位置 s で持つ
+// (上下線が別のトンネルで数十 m 離れている区間では、パスに無い側の線でも当てはめられるように)。
+// GRID には負の値 -(番号 * 1048576 + k) - 1 で入れる
+const ALTS = [];
+function gridAdd(lon, lat, code) {
+  for (let k = 0; k < lon.length - 1; k++) {
+    const ix0 = Math.floor(Math.min(lon[k], lon[k + 1]) / CELL), ix1 = Math.floor(Math.max(lon[k], lon[k + 1]) / CELL);
+    const iy0 = Math.floor(Math.min(lat[k], lat[k + 1]) / CELL), iy1 = Math.floor(Math.max(lat[k], lat[k + 1]) / CELL);
+    for (let ix = ix0; ix <= ix1; ix++) for (let iy = iy0; iy <= iy1; iy++) {
+      const key = cellKey(ix, iy);
+      let arr = GRID.get(key);
+      if (!arr) GRID.set(key, arr = []);
+      arr.push(code(k));
+    }
+  }
+}
+function decodeCoords(c, sc) {
+  const n = c.length / 2;
+  const lon = new Float64Array(n), lat = new Float64Array(n);
+  let x = 0, y = 0;
+  for (let i = 0; i < n; i++) { x += c[2 * i]; y += c[2 * i + 1]; lon[i] = x / sc; lat[i] = y / sc; }
+  return { lon, lat };
+}
 
 async function loadData() {
   const res = await fetch('data/rail.json');
@@ -105,26 +132,17 @@ async function loadData() {
   rebuildTypes();
   const sc = js.scale;
   PATHS = js.paths.map((p, pi) => {
-    const n = p.c.length / 2;
-    const lon = new Float64Array(n), lat = new Float64Array(n), cd = new Float64Array(n);
-    let x = 0, y = 0;
-    for (let i = 0; i < n; i++) {
-      x += p.c[2 * i]; y += p.c[2 * i + 1];
-      lon[i] = x / sc; lat[i] = y / sc;
-      if (i > 0) {
-        const cl = Math.cos((lat[i] + lat[i - 1]) / 2 * Math.PI / 180);
-        cd[i] = cd[i - 1] + Math.hypot((lon[i] - lon[i - 1]) * R_LON * cl, (lat[i] - lat[i - 1]) * R_LAT);
-      }
+    const { lon, lat } = decodeCoords(p.c, sc);
+    const n = lon.length, cd = new Float64Array(n);
+    for (let i = 1; i < n; i++) {
+      const cl = Math.cos((lat[i] + lat[i - 1]) / 2 * Math.PI / 180);
+      cd[i] = cd[i - 1] + Math.hypot((lon[i] - lon[i - 1]) * R_LON * cl, (lat[i] - lat[i - 1]) * R_LAT);
     }
-    for (let k = 0; k < n - 1; k++) {
-      const ix0 = Math.floor(Math.min(lon[k], lon[k + 1]) / CELL), ix1 = Math.floor(Math.max(lon[k], lon[k + 1]) / CELL);
-      const iy0 = Math.floor(Math.min(lat[k], lat[k + 1]) / CELL), iy1 = Math.floor(Math.max(lat[k], lat[k + 1]) / CELL);
-      for (let ix = ix0; ix <= ix1; ix++) for (let iy = iy0; iy <= iy1; iy++) {
-        const key = cellKey(ix, iy);
-        let arr = GRID.get(key);
-        if (!arr) GRID.set(key, arr = []);
-        arr.push(pi * 1048576 + k);
-      }
+    gridAdd(lon, lat, (k) => pi * 1048576 + k);
+    for (const [c, s] of p.a || []) {
+      const ai = ALTS.length;
+      ALTS.push({ pi, ...decodeCoords(c, sc), s });
+      gridAdd(ALTS[ai].lon, ALTS[ai].lat, (k) => -(ai * 1048576 + k) - 1);
     }
     const st = p.s.map(([nm, s, a, b]) => ({ n: nm, s, a: a ?? s, b: b ?? s }));   // a〜b: 駅 (ホーム) の範囲
     // 駅のホームにかかる短い名前の無いトンネルは、線路の上の駅舎・駅ビル (八王子みなみ野・池袋の東武線など。
@@ -201,10 +219,13 @@ function candidates(lat, lon, radius) {
     const arr = GRID.get(cellKey(ix, iy));
     if (!arr) continue;
     for (const code of arr) {
-      const pi = Math.floor(code / 1048576), k = code % 1048576;
-      const P = PATHS[pi];
-      const ax = (P.lon[k] - lon) * R_LON * cl, ay = (P.lat[k] - lat) * R_LAT;
-      const bx = (P.lon[k + 1] - lon) * R_LON * cl, by = (P.lat[k + 1] - lat) * R_LAT;
+      // 負の値は上下線が分かれた区間のもう一方の線 (ALTS)。線上の位置はパスの位置に割り振ったものを使う
+      const alt = code < 0 ? ALTS[Math.floor((-code - 1) / 1048576)] : null;
+      const k = code < 0 ? (-code - 1) % 1048576 : code % 1048576;
+      const pi = alt ? alt.pi : Math.floor(code / 1048576);
+      const P = PATHS[pi], G = alt || P, sv = alt ? alt.s : P.cd;
+      const ax = (G.lon[k] - lon) * R_LON * cl, ay = (G.lat[k] - lat) * R_LAT;
+      const bx = (G.lon[k + 1] - lon) * R_LON * cl, by = (G.lat[k + 1] - lat) * R_LAT;
       const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy;
       let t = L2 > 0 ? -(ax * dx + ay * dy) / L2 : 0;
       t = Math.max(0, Math.min(1, t));
@@ -214,8 +235,9 @@ function candidates(lat, lon, radius) {
       if (!cur || d < cur.d) {
         best.set(pi, {
           pi, line: P.line, d,
-          s: P.cd[k] + t * (P.cd[k + 1] - P.cd[k]),
-          bearing: (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360,
+          s: sv[k] + t * (sv[k + 1] - sv[k]),
+          // もう一方の線をパスと逆向きに描いていても、パスの向きにそろえる (進行方向の判定に使う)
+          bearing: (Math.atan2(dx, dy) * 180 / Math.PI + (alt && sv[k + 1] < sv[k] ? 180 : 0) + 360) % 360,
         });
       }
     }
@@ -255,6 +277,8 @@ const S = {
   frozenV: 0,                  // そのときの直前の生の速度 [m/s]
   arrivedAt: 0,                // 最後に駅に着いたと判定した時刻
   arrivedOff: false,           // そのとき止まった位置のずれを stopOffs に足したか
+  walkAnchor: null,            // 止まった所 {lat, lon} (歩いて乗り換えたかを見るため)
+  walking: false,              // 歩いて乗り換えた後、列車で走り出すまで
   typeLine: null,              // 種別を判定している路線 (line index)
   typeSel: null,               // 手動で選んだ種別 (null = 自動)
   typeCands: null,             // 自動判定: まだ可能性のある種別の配列
@@ -496,6 +520,18 @@ function updateStop(t) {
     S.stopLinesAt = S.slowSince;
     S.stopLines = stationLinesAt(S.lastFix.lat, S.lastFix.lon);
   }
+  // 止まったまま (歩く速さで) 止まった所から WALK_M 以上離れたら、歩いて乗り換えた (乗り換え駅で別の路線へ)。
+  // 乗る車両が変わるので、止まった位置のずれを捨て、次に列車で走り出すまでは覚えない
+  if (S.speed >= WALK_END_V) S.walking = false;
+  if (S.speed >= WALK_MAX_V) S.walkAnchor = null;   // 歩くより速い: 列車が動いた
+  else if (S.speed < STOP_V && S.lastFix && S.acc <= WALK_ACC) {
+    if (!S.walkAnchor) S.walkAnchor = { lat: S.lastFix.lat, lon: S.lastFix.lon };
+    else if (!S.walking && geoDist(S.walkAnchor, S.lastFix) > WALK_M) {
+      S.walking = true;
+      if (S.stopOffs.length) logEvent('walk', '', '歩いて移動した (止まる位置のずれを捨てる)');
+      S.stopOffs = [];
+    }
+  }
   const P = PATHS[S.pi];
   if (!P) { S.stopSt = null; if (S.speed >= STOP_V) S.slowSince = 0; else if (!S.slowSince) S.slowSince = t; return; }
   const acc = Math.min(S.acc || 0, 100);
@@ -514,7 +550,7 @@ function updateStop(t) {
       const off = (S.s - best.s) * (S.dir || 1);
       logEvent('arrive', best.n, `中心から ${Math.round(off)} m`);
       S.arrivedAt = t;
-      S.arrivedOff = S.dir !== 0 && Math.abs(off) <= STOP_OFF_MAX;
+      S.arrivedOff = S.dir !== 0 && Math.abs(off) <= STOP_OFF_MAX && !S.walking;
       if (S.arrivedOff) S.stopOffs.push(off);
     }
     S.stopSt = { pi: S.pi, s: best.s, a: best.a, b: best.b, n: best.n };
@@ -1088,10 +1124,13 @@ function render() {
   $('dirLabel').textContent = !P ? '' : S.dir === 0 ? '進行方向を判定中' :
     (here && S.speed < 2 ? `${here.n} 停車中` : '');
   const estCls = S.est ? 'est-val' : '';
+  // 停車駅までの残り距離は、駅の中心ではなく、この乗車で止まった位置のずれ (乗っている位置で決まる) を足した所まで
+  const off = stopOffset();
+  const stopDist = (a) => Math.max(0, a.dist + off);
   if (ahead.length) {
     const nx = ahead[0];
     $('nextName').textContent = nx.n;
-    $('nextDist').textContent = fmtDist(nx.dist);
+    $('nextDist').textContent = fmtDist(stopDist(nx));
     $('nextDist').className = 'big ' + estCls;
     const e = nextEtaSec(nx, t);
     // 停車中はいつ発車するか分からないので、時刻ではなく発車後の所要時間を出す
@@ -1103,15 +1142,21 @@ function render() {
     $('nextEta').textContent = '--';
   }
   const when = (e) => e == null ? '--' : isStopped() ? `発車後 約${fmtDur(e)}` : fmtClock(t + e * 1000);
-  // 次の停車駅の手前の通過駅 (近い順)、続いてその先の停車駅を、合わせて 4 件まで
-  const FOLLOW_MAX = 4;
-  const passing = ahead.length ? aheadAll.filter((a) => !a.stop && a.dist < ahead[0].dist).slice(0, FOLLOW_MAX) : [];
-  // 2 つ先以降の停車駅は、途中の停車時間が分からないので距離だけ
-  $('following').innerHTML =
+  // 実際の順に並べる: 次の停車駅の手前の通過駅 (近い順) を上に小さく、次の停車駅を大きく、その先の停車駅を下に。
+  // 縦長にならないように、通過駅は 5 行まで (それより多ければ近い 4 駅と「ほか n 駅を通過」)。
+  // その先の停車駅は通過駅と合わせて 4 行まで (通過駅が多いときは次の停車駅が一番下になる)
+  const FOLLOW_MAX = 4, PASS_MAX = 5;
+  const passAll = ahead.length ? aheadAll.filter((a) => !a.stop && a.dist < ahead[0].dist) : [];
+  const passing = passAll.length > PASS_MAX ? passAll.slice(0, PASS_MAX - 1) : passAll;
+  const passRows = passing.length + (passAll.length > passing.length ? 1 : 0);
+  $('passing').innerHTML =
     passing.map((a) => `<li class="pass"><span><em>通過</em>${esc(a.n)}</span>` +
       `<span>${fmtDist(a.dist)}　${when(passSec(a.dist))}</span></li>`).join('') +
-    ahead.slice(1, 1 + FOLLOW_MAX - passing.length)
-      .map((a) => `<li><span>${esc(a.n)}</span><span>${fmtDist(a.dist)}</span></li>`).join('');
+    (passAll.length > passing.length ? `<li class="pass"><span>… ほか ${passAll.length - passing.length} 駅を通過</span></li>` : '');
+  // 2 つ先以降の停車駅は、途中の停車時間が分からないので距離だけ
+  $('following').innerHTML =
+    ahead.slice(1, 1 + Math.max(0, FOLLOW_MAX - passRows))
+      .map((a) => `<li><span>${esc(a.n)}</span><span>${fmtDist(stopDist(a))}</span></li>`).join('');
 
   // トンネル
   const ti = tunnelInfo(ahead.length ? ahead[0].dist : null);
@@ -1399,7 +1444,7 @@ function start() {
   S.running = true;
   S.lastFixAt = 0; S.lastSeenAt = 0;   // 前回の測位を引きずらず「測位待ち」から始める
   S.stopOffs = [];                     // 止まる位置のずれは乗る車両で変わるので乗車ごと
-  S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false;
+  S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.walking = false;
   $('startBtn').textContent = '停止';
   logStart();
   if (SIM) { requestWakeLock(); startSim(SIM); return; }

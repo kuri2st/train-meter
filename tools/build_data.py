@@ -11,6 +11,7 @@ train-meter 配信用データ作成スクリプト
 
 処理の流れ
   1. 路線ごとに区間をつなぎ、分岐点ではまっすぐ続く方をつないで「パス」(一本の折れ線) を作る
+     上下線が分かれた区間は短い方をパスにし、もう一方の線は位置の当てはめ用にパスに付ける
   2. 折れ線を間引く (Douglas-Peucker, 許容 3 m)
   3. 駅をパス上に投影し、起点からの距離 [m] と駅 (ホーム) の範囲 [m] を持たせる
   4. OSM のトンネルをパスに重ね、パス上の区間 [開始 m, 終了 m] として持たせる
@@ -36,6 +37,9 @@ TUNNEL_MATCH_M = 30.0     # トンネルとパスを同一とみなす距離
 TUNNEL_COVER = 0.6        # トンネル点のうちこの割合以上がパス近傍なら採用
 STATION_MATCH_M = 150.0   # 駅をパスに載せる最大距離
 COORD_SCALE = 1e5         # 座標を整数化する倍率 (約 1 m)
+ALT_RATIO_MAX = 1.1       # 上下線が分かれた区間の、もう一方の線とみなす長さの比の上限 (これより長いものは別の経路として捨てる)
+ALT_MIN_SEP_M = 15.0      # もう一方の線を持たせるのは、残した線からこれ以上離れる所があるときだけ [m]
+ALT_END_M = 10.0          # もう一方の線の両端が、パスからこの距離以内にあること [m]
 
 COMPANY_SHORT = {
     "北海道旅客鉄道": "JR北海道",
@@ -221,8 +225,10 @@ def contract(seg_list):
     return out
 
 
-def remove_parallel(seg_list):
-    """同じ 2 つの分岐点を結ぶ線が複数ある (上下線が分かれた区間など) ときは短い方だけ残す"""
+def remove_parallel(seg_list, alts=None):
+    """同じ 2 つの分岐点を結ぶ線が複数ある (上下線が分かれた区間など) ときは短い方だけ残す。
+    alts にリストを渡すと、捨てた線のうち長さが残した線とほぼ同じ (上下線が別に敷かれた所) で、
+    ALT_MIN_SEP_M 以上離れる所があるものを入れる (アプリで位置を当てはめるときだけ使う)"""
     for _ in range(20):
         chains = contract(seg_list)
         groups = defaultdict(list)
@@ -237,7 +243,12 @@ def remove_parallel(seg_list):
                 changed = True
                 continue
             if len(cs) > 1:
-                cs = [min(cs, key=lambda c: cumdist(c)[-1])]
+                cs = sorted(cs, key=lambda c: cumdist(c)[-1])
+                if alts is not None:
+                    for o in cs[1:]:
+                        if is_alt_track(cs[0], o):
+                            alts.append(o)
+                cs = cs[:1]
                 changed = True
             kept.extend(cs)
         seg_list = kept
@@ -246,9 +257,21 @@ def remove_parallel(seg_list):
     return seg_list
 
 
-def build_paths(seg_list):
-    """区間の集合を、分岐点でまっすぐ続く方をつないだ折れ線の集合にする"""
-    seg_list = remove_parallel(seg_list)
+def is_alt_track(kept, other):
+    """捨てる線 other が、残す線 kept と同じ区間の上下線の片方か (長さがほぼ同じで、離れている所がある)"""
+    lk, lo = cumdist(kept)[-1], cumdist(other)[-1]
+    if lk <= 0 or lo > lk * ALT_RATIO_MAX:
+        return False
+    pk, _ = resample(kept, SAMPLE_STEP_M)
+    po, _ = resample(other, SAMPLE_STEP_M)
+    d, _ = cKDTree(to_xy(pk[:, 0], pk[:, 1])).query(to_xy(po[:, 0], po[:, 1]))
+    return float(d.max()) >= ALT_MIN_SEP_M
+
+
+def build_paths(seg_list, alts=None):
+    """区間の集合を、分岐点でまっすぐ続く方をつないだ折れ線の集合にする。
+    alts にリストを渡すと、捨てた上下線の片方を入れる (remove_parallel)"""
+    seg_list = remove_parallel(seg_list, alts)
 
     # 各区間の両端 (区間番号, 端 0/1)
     node_ends = defaultdict(list)
@@ -350,12 +373,14 @@ def main():
 
     lines = []          # [{n, c, k1, k2}]
     paths = []          # dict
+    line_alts = {}      # 路線番号 -> 上下線が分かれた区間のもう一方の線 [coords]
     for key in sorted(segs):
         name, comp = key
         li = len(lines)
         k1, k2 = meta[key]
         lines.append({"n": name, "c": short_company(comp), "k1": k1, "k2": k2})
-        for coords, loop in build_paths(segs[key]):
+        line_alts[li] = []
+        for coords, loop in build_paths(segs[key], line_alts[li]):
             sc = simplify(coords, SIMPLIFY_TOL_M)
             # 整数化してから距離を計算 (アプリ側と一致させる)
             ic = np.round(sc * COORD_SCALE).astype(np.int64)
@@ -365,8 +390,42 @@ def main():
                 continue
             fc = ic / COORD_SCALE
             paths.append({"line": li, "ic": ic, "fc": fc, "cd": cumdist(fc),
-                          "loop": bool(loop), "st": [], "tn": []})
+                          "loop": bool(loop), "st": [], "tn": [], "alt": []})
     print(f"パス {len(paths)} 本, 頂点 {sum(len(p['ic']) for p in paths)} 個")
+
+    # ---- 2b. 上下線が分かれた区間のもう一方の線を、両端が載るパスに付ける。
+    # 線上の位置は、両端のパス上の位置の間を長さの割合で割り振る (相原の手前の相原トンネル側など)
+    by_line0 = defaultdict(list)
+    for pi, p in enumerate(paths):
+        by_line0[p["line"]].append(pi)
+    n_alt = n_alt_skip = 0
+    for li, alts in line_alts.items():
+        for coords in alts:
+            sc = simplify(coords, SIMPLIFY_TOL_M)
+            ic = np.round(sc * COORD_SCALE).astype(np.int64)
+            dedup = np.concatenate([[True], np.any(np.diff(ic, axis=0) != 0, axis=1)])
+            ic = ic[dedup]
+            if len(ic) < 2:
+                continue
+            fc = ic / COORD_SCALE
+            frac = cumdist(fc)
+            alen = frac[-1]
+            frac = frac / alen
+            placed = False
+            for pi in by_line0[li]:
+                p = paths[pi]
+                sa, da = project(p["fc"], p["cd"], fc[0, 0], fc[0, 1])
+                sb, db = project(p["fc"], p["cd"], fc[-1, 0], fc[-1, 1])
+                if da > ALT_END_M or db > ALT_END_M:
+                    continue
+                if not (alen / ALT_RATIO_MAX / 1.05 <= abs(sb - sa) <= alen * 1.05):   # 環状線の継ぎ目などをまたいだ
+                    continue
+                p["alt"].append((ic, fc, sa + (sb - sa) * frac))
+                placed = True
+                break
+            n_alt += placed
+            n_alt_skip += not placed
+    print(f"上下線が分かれた区間のもう一方の線: パスに付けたもの {n_alt} 本, 付けられなかったもの {n_alt_skip} 本")
 
     # ---- 3. 駅
     by_line = defaultdict(list)
@@ -411,6 +470,11 @@ def main():
         samp_xy.append(to_xy(pts[:, 0], pts[:, 1]))
         samp_path.append(np.full(len(s), pi))
         samp_s.append(s)
+        for _, fc, ss in p["alt"]:      # もう一方の線のトンネル (相原トンネルなど) もパスに載せる
+            pts, s = resample(fc, SAMPLE_STEP_M)
+            samp_xy.append(to_xy(pts[:, 0], pts[:, 1]))
+            samp_path.append(np.full(len(s), pi))
+            samp_s.append(np.interp(s, cumdist(fc), ss))
     samp_xy = np.concatenate(samp_xy)
     samp_path = np.concatenate(samp_path)
     samp_s = np.concatenate(samp_s)
@@ -467,6 +531,9 @@ def main():
             **({"o": 1} if p["loop"] else {}),
             "s": [[nm, round(s, 1), round(a, 1), round(b, 1)] for nm, s, a, b in p["st"]],
             "t": [[round(a, 1), round(b, 1)] + ([nm] if nm else []) for a, b, nm in p["tn"]],
+            # もう一方の線: [座標 (c と同じ差分の形), 各頂点のパス上の位置 [m]]
+            **({"a": [[[int(ic[0, 0]), int(ic[0, 1])] + np.diff(ic, axis=0).ravel().astype(int).tolist(),
+                       [round(float(x), 1) for x in ss]] for ic, _, ss in p["alt"]]} if p["alt"] else {}),
         })
     out = {
         "v": 1,

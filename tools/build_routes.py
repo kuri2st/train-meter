@@ -249,12 +249,78 @@ def main():
                 out[lab]["express"] = ex
         else:
             out[lab] = g
+    dropped = drop_same_stops(out, set(labels), manual)
+    if dropped:
+        print(f"  ほかの種別と同じ駅に止まる、路線名だけの系統を一覧から外した {len(dropped)}: {dropped}")
     with open(OUT_TYPES, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=1)
     with open(OUT_ROUTES, "w", encoding="utf-8") as f:
         json.dump(routes, f, ensure_ascii=False, separators=(",", ":"))
     print(f"出力: 種別のある路線 {len(out) - 1} (OSM {len(gen)}, 手作りに乗り入れ系統を追加 {len(replaced)}: {replaced})")
     print(f"  {OUT_TYPES} ({os.path.getsize(OUT_TYPES) / 1e3:.0f} kB), {OUT_ROUTES} ({os.path.getsize(OUT_ROUTES) / 1e3:.0f} kB)")
+
+
+def is_line_name(name, lines):
+    """系統名が正式路線の名前だけでできているか (「小田急江ノ島線」「小田急小田原線・江ノ島線」)。
+    先頭に会社名の頭 (小田急) が付いていてもよい。愛称 (京浜東北線・湘南新宿ライン) は False"""
+    for part in name.split("・"):
+        if not any(part.endswith(n) and (part == n or any(c.startswith(part[:-len(n)]) for c in cs))
+                   for n, cs in lines.items()):
+            return False
+    return True
+
+
+def drop_same_stops(out, osm_labels, manual):
+    """OSM の種別名の無い系統で、名前が路線名だけのもの (小田急江ノ島線) は、その路線で止まる駅が
+    手作りの種別と同じ (系統の両端の間で比べる) なら、その路線の種別の一覧から外す。
+    江ノ島線では「小田急江ノ島線」が各停と、「小田急小田原線・江ノ島線」が藤沢止まりの快急と同じだった。
+    比べる相手を手作りの種別に限るのは、OSM の系統どうしだと、その路線で止まる駅が同じでも
+    行き先の違う別の列車のことがあるため (高崎線の「高崎線」と「湘南新宿ライン 快速」)。
+    外した (路線, 系統) の一覧を返す"""
+    with open(bd.OUT, encoding="utf-8") as f:
+        rail = json.load(f)
+    lines = defaultdict(set)
+    for l in rail["lines"]:
+        lines[l["n"]].add(l["c"])
+    pos = defaultdict(dict)    # 路線 -> 駅名 -> (パス, 位置)
+    for pi, p in enumerate(rail["paths"]):
+        l = rail["lines"][p["l"]]
+        lab = f"{l['c']} {l['n']}"
+        for nm, s, *_ in p["s"]:
+            pos[lab].setdefault(nm, (pi, s))
+    dropped = []
+    for lab, g in out.items():
+        if lab.startswith("_") or lab not in pos or lab not in manual:
+            continue
+        P = pos[lab]
+        mtypes = [t for t in manual[lab]["types"]]
+
+        def stops(ty, pi, a, b):
+            v = g["types"][ty]
+            names = P if v == "all" else [n for n in v if n in P]
+            return {n for n in names if P[n][0] == pi and a - 1 <= P[n][1] <= b + 1}
+
+        for ty in list(g["order"]):
+            if ty not in osm_labels or not is_line_name(ty, lines):
+                continue
+            v = g["types"][ty]
+            if v == "all":      # 全駅に止まる: 手作りの各駅停車と同じ
+                same = next((o for o in mtypes if g["types"].get(o) == "all"), None)
+            else:
+                names = [n for n in v if n in P]
+                if len(names) < 2 or len({P[n][0] for n in names}) != 1:
+                    continue
+                pi = P[names[0]][0]
+                a, b = min(P[n][1] for n in names), max(P[n][1] for n in names)
+                mine = stops(ty, pi, a, b)
+                same = next((o for o in mtypes if o in g["types"] and stops(o, pi, a, b) == mine), None)
+            if same:
+                g["order"].remove(ty)
+                del g["types"][ty]
+                if ty in g.get("express", []):
+                    g["express"].remove(ty)
+                dropped.append(f"{lab}: {ty} = {same}")
+    return dropped
 
 
 LOCAL_TYPES = ("各駅停車", "普通")
