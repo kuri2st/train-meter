@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v37';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v38';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 到着予想で使う減速度 [m/s^2]
@@ -22,7 +22,8 @@ const SMOOTH_HALF_S = 4;               // なめらかな速度グラフの平�
 const GPS_LOST_MS = 3000;               // これ以上 GPS が来なければ推定に切り替え
 const ACC_LIMIT = 150;                  // これより精度が悪い測位は捨てる [m]
 const A_MAX = 1.5;                      // 速度の変化として許す加減速度 [m/s^2] (列車は通常 1 前後)
-const ISOLATED_ACC = 20;                // 推定中に単発で届いた測位で、これより精度が悪ければ速度を使わない [m]
+const EST_STOP_V = 60 / 3.6;            // GPS が途切れたときこれより遅ければ、次の停車駅で止まるように推定する [m/s] (通過は時速 75 km 以上)
+const ISOLATED_ACC = 20;               // 推定中に単発で届いた測位で、これより精度が悪ければ速度を使わない [m]
 const STOP_V = 1.5;                     // これ未満を停止とみなす [m/s]
 const STOP_HOLD_MS = 3000;              // この時間停止が続いたら駅に着いたとみなす
 const STOP_MARGIN = 40;                 // 駅 (ホーム) の範囲からこの距離までは駅とみなす [m] (+ GPS 精度、最大 +100)
@@ -415,7 +416,9 @@ function onFix(fix) {
     // 離れていないことが多く、GPS の誤差で近い方が入れ替わる (大きな駅の付近で並走する別会社の線や新幹線など)。
     // 停車中は乗り換えない。手で選んだ路線と、運転系統が通る路線へは今までどおり。
     // 最後に止まった所に今の路線の駅が無く、乗り換え先の路線にはあるときも乗り換える (並走する新幹線などに取り違えたままにならないように)
-    if (S.pi >= 0 && chosen.line !== PATHS[S.pi].line && chosen.line !== S.pinnedLine &&
+    // 歩いて乗り換えた後 (列車で走り出すまで) は、今の路線に留めない (藤沢で JR から小田急のホームへ移っても、
+    // 線路が 15〜20 m しか離れていないので JR のままになり、発車後も 40 秒ほど次駅が辻堂だった)
+    if (S.pi >= 0 && !S.walking && chosen.line !== PATHS[S.pi].line && chosen.line !== S.pinnedLine &&
         !(lacksStopStation(PATHS[S.pi].line) && !lacksStopStation(chosen.line))) {
       const rl = S.routeNow ? routeLines(S.routeNow) : null;
       if (!(rl && rl.has(chosen.line))) {
@@ -579,9 +582,10 @@ function updateStop(t) {
   if (best) {
     if (!S.stopSt || S.stopSt.n !== best.n) {
       const off = (S.s - best.s) * (S.dir || 1);
-      logEvent('arrive', best.n, `中心から ${Math.round(off)} m`);
+      logEvent('arrive', best.n, S.est ? `推定 (GPS なし)` : `中心から ${Math.round(off)} m`);
       S.arrivedAt = t;
-      S.arrivedOff = S.dir !== 0 && Math.abs(off) <= STOP_OFF_MAX && !S.walking;
+      // 推定で止めた位置は測っていないので、止まる位置のずれには使わない
+      S.arrivedOff = S.dir !== 0 && Math.abs(off) <= STOP_OFF_MAX && !S.walking && !S.est;
       if (S.arrivedOff) S.stopOffs.push(off);
     }
     S.stopSt = { pi: S.pi, s: best.s, a: best.a, b: best.b, n: best.n };
@@ -622,10 +626,15 @@ function lineTypes() {
     // 路線が変わったら判定をやり直す。ただし運転系統で乗り入れた (京浜東北線が東北線→東海道線) ときは
     // 同じ名前の種別が新しい路線にもあれば引き継ぐ
     const keep = S.routeNow && T.order.includes(S.routeNow) ? S.routeNow : null;
-    const manual = keep && S.typeSel === keep;
+    // 線路がつながった先へそのまま走った (歩いて乗り換えていない) なら、前の路線の種別の候補のうち、
+    // 新しい路線にも同じ名前があるものを引き継ぐ (小田急の快速急行が相模大野で江ノ島線→小田原線へ入ると
+    // 各停〜快急に戻っていた)。歩いたときは typeLine を null にしてあるので、引き継がない
+    const carry = !keep && S.typeLine != null && S.typeCands ? S.typeCands.filter((c) => T.order.includes(c)) : [];
+    const sel = keep ? (S.typeSel === keep ? keep : null)
+      : carry.length && S.typeSel && T.order.includes(S.typeSel) ? S.typeSel : null;
     S.typeLine = P.line;
-    S.typeSel = manual ? keep : null;
-    S.typeCands = keep ? [keep] : [...T.order];
+    S.typeSel = sel;
+    S.typeCands = keep ? [keep] : carry.length ? carry : [...T.order];
   }
   return T;
 }
@@ -721,10 +730,15 @@ function tick() {
   if (!S.running) return;
   if (!NATIVE && document.hidden) return;   // ブラウザは裏で位置が来ないので推定もしない
   if (S.lastFixAt && t - S.lastFixAt > GPS_LOST_MS) {
-    if (!S.est) S.estDecel = recentDecel();
+    if (!S.est) { S.estDecel = recentDecel(); S.estStop = estStopTarget(); }
     if (S.passCheck) S.passCheck.est = true;
     S.est = true;
     if (S.estDecel) S.speed = Math.max(0, S.speed - S.estDecel * dt);
+    // 停車駅へ入るところで途切れたなら、その駅で止まるように減速する
+    if (S.estStop && S.estStop.pi === S.pi) {
+      const D = (S.estStop.s - S.s) * S.dir;
+      S.speed = Math.min(S.speed, Math.sqrt(2 * S.estStop.a * Math.max(0, D)));
+    }
     if (S.pi >= 0 && S.dir !== 0) {
       const P = PATHS[S.pi];
       S.s = wrapS(P, S.s + S.dir * S.speed * dt);
@@ -734,6 +748,26 @@ function tick() {
     if (!last || t - last.t >= 1000) { pushHist(t, S.speed, true); logRow({ t, k: 'est', ...logState(t) }); }
     updateStop(t);
   }
+}
+
+/** GPS が途切れたとき、次の停車駅へ入るところなら、止まる位置 {pi, s, a: 減速度} を返す。
+ *  町田のように屋根のある駅へ時速 30 km で入るところで 90 秒途切れ、直前の速度のまま駅を過ぎて
+ *  着いたことが分からなかった。通過する列車を止めないよう、EST_STOP_V より遅いときだけにする */
+function estStopTarget() {
+  const P = PATHS[S.pi];
+  if (!P || S.dir === 0 || S.speed > EST_STOP_V) return null;
+  const nx = stationsAhead(1)[0];
+  if (!nx || nx.other) return null;
+  const st = P.st.find((x) => x.n === nx.n && aheadDist(x, S.s, S.dir) === nx.dist);
+  if (!st) return null;
+  // 止まる位置: 駅の中心 + この乗車で止まった位置のずれ。ずれは駅ごとに ±40 m ほどばらつくので、
+  // 今の速度から普通の減速 (DECEL) で止まれる位置より手前なら、そこまで延ばす。ホームの先端は越えない
+  const v2 = S.speed * S.speed;
+  const front = st.b - st.a > 20 ? (S.dir > 0 ? st.b : st.a) : st.s + S.dir * STOP_OFF_MAX;
+  const dFront = (front - S.s) * S.dir;
+  if (dFront <= 0 || v2 / (2 * dFront) > A_MAX) return null;   // もうホームの中では止まれない
+  const D = Math.min(dFront, Math.max((st.s - S.s) * S.dir + stopOffset(), v2 / (2 * DECEL)));
+  return { pi: S.pi, s: S.s + S.dir * D, a: D > 0 ? Math.max(DECEL, v2 / (2 * D)) : DECEL };
 }
 
 function pushHist(t, v, est) {
@@ -1480,6 +1514,7 @@ function start() {
   S.lastFixAt = 0; S.lastSeenAt = 0;   // 前回の測位を引きずらず「測位待ち」から始める
   S.stopOffs = [];                     // 止まる位置のずれは乗る車両で変わるので乗車ごと
   S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.walking = false;
+  S.typeLine = null;                   // 種別は乗車ごとに判定し直す (前の乗車の種別を別の路線へ引き継がない)
   $('startBtn').textContent = '停止';
   logStart();
   if (SIM) { requestWakeLock(); startSim(SIM); return; }
