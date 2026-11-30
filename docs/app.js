@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v40';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v41';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -1606,6 +1606,8 @@ async function startNative() {
     }));
     // 裏ではタイマーが間引かれるので、サービスからの 1 秒ごとの合図で推定と通知を進める
     await sub('tick', () => { tick(); updateNotification(now()); });
+    // 加速度の 1 秒ごとの要約 (今は記録するだけ。発車・停止や歩行の判定に使えるかをログで調べる)
+    await sub('motion', (m) => logMotion(m));
     await TrainLocation.start();
   } catch (e) {
     stop();
@@ -1737,7 +1739,19 @@ $('settings').addEventListener('close', () => {
 // IndexedDB に記録し、CSV で書き出す。「開始」〜「停止」を 1 つの記録 (セッション) にする
 const LOG = { db: null, buf: [], sess: 0 };
 const LOG_COLS = ['time', 't', 'kind', 'lat', 'lon', 'acc', 'v_raw_kmh', 'heading', 'v_kmh', 'est', 'line', 's', 'dir',
-  'next', 'next_dist', 'eta', 'type', 'here', 'note'];
+  'next', 'next_dist', 'eta', 'type', 'here', 'note',
+  // 加速度の 1 秒ごとの要約 (kind = motion の行だけ。Android アプリのみ)。端末の座標系 [m/s^2]:
+  // 平均 (重力込み)、各軸と大きさの標準偏差、重力の平均、歩数のような山の数、サンプル数
+  'm_ax', 'm_ay', 'm_az', 'm_sx', 'm_sy', 'm_sz', 'm_sm', 'm_gx', 'm_gy', 'm_gz', 'm_pk', 'm_n'];
+
+/** 加速度の 1 秒分の要約を記録する (t はその 1 秒の始まり。状態は受け取った時点のもの) */
+function logMotion(m) {
+  if (!LOG.sess || !m || !m.n) return;
+  const num = (x) => (x == null || !Number.isFinite(x) ? '' : +x.toFixed(3));
+  logRow({ t: m.t, k: 'motion', ...logState(now()),
+    m_ax: num(m.ax), m_ay: num(m.ay), m_az: num(m.az), m_sx: num(m.sx), m_sy: num(m.sy), m_sz: num(m.sz), m_sm: num(m.sm),
+    m_gx: num(m.gx), m_gy: num(m.gy), m_gz: num(m.gz), m_pk: m.pk, m_n: m.n });
+}
 
 function logDb() {
   if (LOG.db) return Promise.resolve(LOG.db);

@@ -23,7 +23,7 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * JS (docs/app.js) から使う位置取得。window.Capacitor.Plugins.TrainLocation
- *   start()                       権限を確認してサービスを開始。以後 "location" と "tick" イベントを送る
+ *   start()                       権限を確認してサービスを開始。以後 "location" と "tick"、加速度の要約の "motion" イベントを送る
  *   stop()                        サービスを止める
  *   setNotification({title, text}) 通知の表示を変える
  *   shareFile({name, text})       テキストをファイルにして共有画面を出す (走行ログの書き出し)
@@ -71,6 +71,19 @@ public class TrainLocationPlugin extends Plugin {
             @Override
             public void onHeartbeat() {
                 notifyListeners("tick", new JSObject());
+            }
+
+            @Override
+            public void onMotion(TrainLocationService.MotionWindow w) {
+                JSObject o = new JSObject();
+                o.put("t", w.wallMs);
+                o.put("n", w.n);
+                o.put("ax", w.ax); o.put("ay", w.ay); o.put("az", w.az);
+                o.put("sx", w.sx); o.put("sy", w.sy); o.put("sz", w.sz);
+                o.put("sm", w.sm);
+                if (w.gn > 0) { o.put("gx", w.gx); o.put("gy", w.gy); o.put("gz", w.gz); }
+                o.put("pk", w.peaks);
+                notifyListeners("motion", o);
             }
         };
         ContextCompat.startForegroundService(getContext(), new Intent(getContext(), TrainLocationService.class));
