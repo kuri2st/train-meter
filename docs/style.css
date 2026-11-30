@@ -139,3 +139,5 @@ dialog.ted { width: min(520px, calc(100vw - 24px)); max-height: calc(100vh - 24p
   background: var(--bg); color: var(--fg); margin: 4px 0; }
 .log-btns { display: flex; gap: 6px; margin-bottom: 4px; }
 .log-btns button { flex: 1; padding: 8px 4px; font-size: 0.85rem; }
+
+.muted.small { font-size: 0.75rem; }

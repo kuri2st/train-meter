@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v31';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v32';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 到着予想で使う減速度 [m/s^2]
@@ -43,6 +43,7 @@ const FROZEN_JUMP_V = 8;                // そのときの (飛んだ距離 / �
 const FROZEN_HOLD_V = 8;                // GPS の速度がこれより速かったのに同じ位置で急に 0 になったら、直前の速度を保つ [m/s]
 const FROZEN_HOLD_MS = 10000;           // 保つ長さの上限
 const STATION_COVER_MAX = 150;         // 駅のホームにかかる、これより短い名前の無いトンネルは駅舎とみなして除く [m]
+const STATION_BLDG_MAX = 400;          // これより短く、ほぼ駅の範囲に収まる名前の無いトンネルも駅舎とみなす [m]
 const DIR_FLIP_N = 3;                  // GPS の向きが今の進行方向と逆の測位がこの回数続いたら逆にする
 const HIST_MAX_SEC = 1800;
 
@@ -147,8 +148,19 @@ async function loadData() {
     const st = p.s.map(([nm, s, a, b]) => ({ n: nm, s, a: a ?? s, b: b ?? s }));   // a〜b: 駅 (ホーム) の範囲
     // 駅のホームにかかる短い名前の無いトンネルは、線路の上の駅舎・駅ビル (八王子みなみ野・池袋の東武線など。
     // OSM で tunnel=yes + covered=yes になっている) なので、トンネルとして扱わない
-    const tn = p.t.map(([a, b, nm]) => ({ a, b, n: nm || null }))
-      .filter((t) => t.n || t.b - t.a >= STATION_COVER_MAX || !st.some((x) => t.b >= x.a - 50 && t.a <= x.b + 50));
+    // 150 m 以上でも、8 割以上が駅の範囲 (ホーム ± 50 m) に収まり、前後 100 m に別のトンネルが無い (地下駅ではない)
+    // ものは駅舎・駅ビル (藤沢・大船・川崎・大宮・高崎・新宿など)
+    const tn0 = p.t.map(([a, b, nm]) => ({ a, b, n: nm || null }));
+    const tn = tn0.filter((t) => {
+      if (t.n) return true;
+      const over = st.filter((x) => t.b >= x.a - 50 && t.a <= x.b + 50);
+      if (!over.length) return true;
+      const len = t.b - t.a;
+      if (len < STATION_COVER_MAX) return false;
+      const inside = Math.max(...over.map((x) => Math.min(t.b, x.b + 50) - Math.max(t.a, x.a - 50)));
+      const near = tn0.some((u) => u !== t && u.b >= t.a - 100 && u.a <= t.b + 100);
+      return !(len <= STATION_BLDG_MAX && inside >= 0.8 * len && !near);
+    });
     return { line: p.l, lon, lat, cd, len: cd[n - 1], loop: !!p.o, st, tn };
   });
   // 「路線|駅名」→ 駅の位置 (同じ路線で複数のパスにあるときは最初のもの)
@@ -279,6 +291,7 @@ const S = {
   arrivedOff: false,           // そのとき止まった位置のずれを stopOffs に足したか
   walkAnchor: null,            // 止まった所 {lat, lon} (歩いて乗り換えたかを見るため)
   walking: false,              // 歩いて乗り換えた後、列車で走り出すまで
+  walkReleased: null,          // 歩き出したときに解除したもの (表示用)
   typeLine: null,              // 種別を判定している路線 (line index)
   typeSel: null,               // 手動で選んだ種別 (null = 自動)
   typeCands: null,             // 自動判定: まだ可能性のある種別の配列
@@ -528,8 +541,15 @@ function updateStop(t) {
     if (!S.walkAnchor) S.walkAnchor = { lat: S.lastFix.lat, lon: S.lastFix.lon };
     else if (!S.walking && geoDist(S.walkAnchor, S.lastFix) > WALK_M) {
       S.walking = true;
-      if (S.stopOffs.length) logEvent('walk', '', '歩いて移動した (止まる位置のずれを捨てる)');
+      // 歩いて乗り換えた: 乗る列車が変わるので、止まる位置のずれ・手で選んだ路線と種別・この乗車だけの停車駅の指定を解除する
+      const had = [S.stopOffs.length && '止まる位置の補正', S.pinnedLine != null && '路線', S.typeSel && '種別', S.stopOv.size && '停車駅の指定']
+        .filter(Boolean);
+      logEvent('walk', '', '歩いて移動した' + (had.length ? ` (${had.join('・')}を解除)` : ''));
       S.stopOffs = [];
+      S.pinnedLine = null;
+      S.typeSel = null; S.typeLine = null;   // 種別は判定からやり直す
+      S.stopOv.clear();
+      S.walkReleased = had;
     }
   }
   const P = PATHS[S.pi];
@@ -1121,7 +1141,8 @@ function render() {
   const aheadAll = stationsAheadAll(5);
   const ahead = aheadAll.filter((a) => a.stop);
   const here = stationHere();
-  $('dirLabel').textContent = !P ? '' : S.dir === 0 ? '進行方向を判定中' :
+  $('dirLabel').textContent = S.walking ? '歩行中' + (S.walkReleased && S.walkReleased.length ? `（${S.walkReleased.join('・')}を解除）` : '') :
+    !P ? '' : S.dir === 0 ? '進行方向を判定中' :
     (here && S.speed < 2 ? `${here.n} 停車中` : '');
   const estCls = S.est ? 'est-val' : '';
   // 停車駅までの残り距離は、駅の中心ではなく、この乗車で止まった位置のずれ (乗っている位置で決まる) を足した所まで
@@ -1131,6 +1152,8 @@ function render() {
     const nx = ahead[0];
     $('nextName').textContent = nx.n;
     $('nextDist').textContent = fmtDist(stopDist(nx));
+    // 止まる位置の補正をしているときは、そのことと量を出す
+    $('nextOff').textContent = off ? `止まる位置で補正 ${off > 0 ? '+' : '−'}${Math.round(Math.abs(off))} m（この乗車で止まった直近 ${Math.min(S.stopOffs.length, 7)} 駅の中央値）` : '';
     $('nextDist').className = 'big ' + estCls;
     const e = nextEtaSec(nx, t);
     // 停車中はいつ発車するか分からないので、時刻ではなく発車後の所要時間を出す
@@ -1140,6 +1163,7 @@ function render() {
     $('nextName').textContent = '--';
     $('nextDist').textContent = '--';
     $('nextEta').textContent = '--';
+    $('nextOff').textContent = '';
   }
   const when = (e) => e == null ? '--' : isStopped() ? `発車後 約${fmtDur(e)}` : fmtClock(t + e * 1000);
   // 実際の順に並べる: 次の停車駅の手前の通過駅 (近い順) を上に小さく、次の停車駅を大きく、その先の停車駅を下に。
