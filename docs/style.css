@@ -53,8 +53,12 @@ html, body { margin: 0; background: var(--bg); color: var(--fg);
 .speed.est .status { color: var(--est); }
 
 .card { background: var(--card); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
-.card-head { display: flex; justify-content: space-between; font-size: 0.9rem;
+.card-head { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 8px; font-size: 0.9rem;
   color: var(--muted); margin-bottom: 6px; }
+/* 見出しと右の状態表示が長くて並ばないときは、状態表示を次の行の右へ (同じ行で交互に折り返して読めなかった) */
+.card-head > span:first-child { white-space: nowrap; }
+#dirLabel { margin-left: auto; text-align: right; }
+#dirLabel.walk { color: var(--accent); font-weight: 700; font-size: 0.9rem; }
 canvas { display: block; width: 100%; }
 #chart { height: 150px; }
 #strip { height: 92px; }
