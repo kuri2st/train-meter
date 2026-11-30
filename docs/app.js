@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v32';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v33';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 到着予想で使う減速度 [m/s^2]
@@ -44,6 +44,12 @@ const FROZEN_HOLD_V = 8;                // GPS の速度がこれより速かっ
 const FROZEN_HOLD_MS = 10000;           // 保つ長さの上限
 const STATION_COVER_MAX = 150;         // 駅のホームにかかる、これより短い名前の無いトンネルは駅舎とみなして除く [m]
 const STATION_BLDG_MAX = 400;          // これより短く、ほぼ駅の範囲に収まる名前の無いトンネルも駅舎とみなす [m]
+// 上の決まりでは駅舎とみなされるが、実際は地下駅なのでトンネルとして残す駅 (「会社 路線名|駅名」)
+const STATION_TUNNEL_KEEP = new Set([
+  '東武鉄道 伊勢崎線|押上',
+  '仙台市 南北線|泉中央',
+  '東急電鉄 東急新横浜線|日吉',
+]);
 const DIR_FLIP_N = 3;                  // GPS の向きが今の進行方向と逆の測位がこの回数続いたら逆にする
 const HIST_MAX_SEC = 1800;
 
@@ -155,6 +161,7 @@ async function loadData() {
       if (t.n) return true;
       const over = st.filter((x) => t.b >= x.a - 50 && t.a <= x.b + 50);
       if (!over.length) return true;
+      if (over.some((x) => STATION_TUNNEL_KEEP.has(`${LINES[p.l].c} ${LINES[p.l].n}|${x.n}`))) return true;
       const len = t.b - t.a;
       if (len < STATION_COVER_MAX) return false;
       const inside = Math.max(...over.map((x) => Math.min(t.b, x.b + 50) - Math.max(t.a, x.a - 50)));
@@ -1153,7 +1160,7 @@ function render() {
     $('nextName').textContent = nx.n;
     $('nextDist').textContent = fmtDist(stopDist(nx));
     // 止まる位置の補正をしているときは、そのことと量を出す
-    $('nextOff').textContent = off ? `止まる位置で補正 ${off > 0 ? '+' : '−'}${Math.round(Math.abs(off))} m（この乗車で止まった直近 ${Math.min(S.stopOffs.length, 7)} 駅の中央値）` : '';
+    $('nextOff').textContent = off ? `補正 ${off > 0 ? '+' : '−'}${Math.round(Math.abs(off))} m` : '';
     $('nextDist').className = 'big ' + estCls;
     const e = nextEtaSec(nx, t);
     // 停車中はいつ発車するか分からないので、時刻ではなく発車後の所要時間を出す
