@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v34';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v35';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 到着予想で使う減速度 [m/s^2]

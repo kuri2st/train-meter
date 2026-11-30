@@ -81,6 +81,10 @@ http://127.0.0.1:8765/?sim=東海道新幹線&x=10
   [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) で提供する (`docs/data/LICENSE.md`)。
   国土数値情報の部分は国土数値情報の利用規約に従う。
 
+## 作成について
+
+プログラムとデータの加工処理 (`tools/`) は、Anthropic の AI「Claude」(Claude Code) を用いて作成した。
+
 ## 免責
 
 鉄道会社とは関係のない非公式のアプリです。表示はすべて GPS と地図データからの推定で、正確さは保証しません。
