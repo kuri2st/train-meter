@@ -89,7 +89,9 @@ button.primary { background: var(--accent); color: #002230; border: none; font-w
 .attrib.disclaimer { margin-top: 16px; }
 
 dialog { background: var(--card); color: var(--fg); border: none; border-radius: 14px;
-  width: min(92vw, 420px); }
+  width: min(92vw, 420px); overflow: auto;
+  max-height: calc(100vh - 24px - var(--sa-top) - var(--sa-bottom));
+  max-height: calc(100dvh - 24px - var(--sa-top) - var(--sa-bottom)); }
 dialog::backdrop { background: rgba(0,0,0,0.6); }
 dialog h2 { margin-top: 0; font-size: 1.1rem; }
 dialog h2 .app-ver { font-size: 0.75rem; font-weight: normal; color: var(--muted); margin-left: 6px; }
@@ -106,7 +108,9 @@ fieldset label { display: block; padding: 5px 0; }
 
 /* 種別と停車駅の編集 */
 button.wide { width: 100%; margin: 4px 0 12px; }
-dialog.ted { width: min(520px, calc(100vw - 24px)); max-height: calc(100vh - 24px - var(--sa-top) - var(--sa-bottom)); }
+dialog.ted { width: min(520px, calc(100vw - 24px)); max-height: calc(100vh - 24px - var(--sa-top) - var(--sa-bottom));
+  /* iPhone の Safari はアドレスバーの分 100vh が画面より大きいので、使えるなら表示中の高さ (dvh) にする */
+  max-height: calc(100dvh - 24px - var(--sa-top) - var(--sa-bottom)); }
 .ted-line { display: flex; flex-direction: column; gap: 6px; }
 .ted input, .ted select, .ted textarea { font: inherit; padding: 6px 8px; border-radius: 8px;
   border: 1px solid #3a4550; background: var(--bg); color: var(--fg); width: 100%; }

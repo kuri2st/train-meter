@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v36';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v37';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 到着予想で使う減速度 [m/s^2]
@@ -319,6 +319,10 @@ function angDiff(a, b) { const d = Math.abs(a - b) % 360; return d > 180 ? 360 -
 
 function onFix(fix) {
   const t = now();
+  // 速度・向きが分からないとき、端末によっては null ではなく負の値 (iPhone の位置情報の -1 など) や NaN が来るので、
+  // 「分からない」(null) にそろえる
+  const known = (x) => x != null && Number.isFinite(x) && x >= 0;
+  if (!known(fix.speed) || !known(fix.heading)) fix = { ...fix, speed: known(fix.speed) ? fix.speed : null, heading: known(fix.heading) ? fix.heading : null };
   const { lat, lon, accuracy } = fix;
   S.acc = accuracy;
   S.lastSeenAt = t;   // 捨てる測位も含めて、位置が届いた時刻
