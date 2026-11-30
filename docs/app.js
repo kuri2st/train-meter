@@ -12,10 +12,15 @@
  */
 'use strict';
 
-const APP_VERSION = 'v38';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v39';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
-const DECEL = 0.7;                      // 到着予想で使う減速度 [m/s^2]
+const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
+const ETA_DECEL = 0.55;                 // 到着予想 (カーブを見ない簡単な式) で使う減速度 [m/s^2]。駅の手前でゆっくり入る分を含めて小さめ
+// カーブを見る到着予想の減速度: 時速 40 km より上はゆるく (駅の手前で速度を落としてから入る分)、下は普通に止まる。
+// 全体を 0.55 にすると止まる直前の予想が 3〜4 秒遅くなった (ログ 7 本で最も合う組)
+const ETA_DECEL_HI = 0.45, ETA_DECEL_LO = 0.7, ETA_DECEL_V = 11;
+const CURVE_V_K = 0.9;                  // 半径 R [m] のカーブの速度を CURVE_V_K × √R [m/s] とする (到着予想用)
 const ACCEL = 0.6;                      // 到着予想で使う加速度 [m/s^2]
 const TYPE_BUTTONS_MAX = 5;             // 種別がこれより多い路線はボタンではなくプルダウン
 const SMOOTH_HALF_S = 4;               // なめらかな速度グラフの平均幅 (前後この秒数、表示はこの分遅れる)
@@ -1076,19 +1081,79 @@ function etaSec(D) {
   const vc = cruiseSpeed();
   if (vc < 1) return null;
   const v0 = Math.min(S.speed, vc);
-  const da = (vc * vc - v0 * v0) / (2 * ACCEL), db = vc * vc / (2 * DECEL);
-  if (da + db <= D) return (vc - v0) / ACCEL + (D - da - db) / vc + vc / DECEL;
+  const da = (vc * vc - v0 * v0) / (2 * ACCEL), db = vc * vc / (2 * ETA_DECEL);
+  if (da + db <= D) return (vc - v0) / ACCEL + (D - da - db) / vc + vc / ETA_DECEL;
   // 巡航速度に届かない: 加速して最高 vp に達したらすぐ減速
-  const vp = Math.sqrt((D + v0 * v0 / (2 * ACCEL)) / (1 / (2 * ACCEL) + 1 / (2 * DECEL)));
+  const vp = Math.sqrt((D + v0 * v0 / (2 * ACCEL)) / (1 / (2 * ACCEL) + 1 / (2 * ETA_DECEL)));
   if (vp <= v0) return v0 > 0 ? 2 * D / v0 : null;    // もう減速中
-  return (vp - v0) / ACCEL + vp / DECEL;
+  return (vp - v0) / ACCEL + vp / ETA_DECEL;
+}
+
+/** パスに沿って CURVE_STEP おきの、カーブの半径 [m] (Float32Array、ほぼまっすぐなら Infinity)。
+ *  半径は前後 CURVE_L1・CURVE_L2 m の 3 点の外接円から求め、大きい方を使う
+ *  (線路の継ぎ目の小さな折れは、近い 3 点だけで見ると急カーブに見えるため)。今走っているパスの分だけ求めて持っておく */
+const CURVE_STEP = 20, CURVE_L1 = 60, CURVE_L2 = 100;
+function curveRadii(P) {
+  if (P.curveR) return P.curveR;
+  const n = Math.floor(P.len / CURVE_STEP) + 1;
+  const xs = new Float64Array(n), ys = new Float64Array(n);
+  const cl = Math.cos(P.lat[0] * Math.PI / 180);
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    const s = i * CURVE_STEP;
+    while (j < P.cd.length - 2 && P.cd[j + 1] < s) j++;
+    const f = Math.min(1, Math.max(0, (s - P.cd[j]) / ((P.cd[j + 1] - P.cd[j]) || 1)));
+    xs[i] = (P.lon[j] + (P.lon[j + 1] - P.lon[j]) * f) * R_LON * cl;
+    ys[i] = (P.lat[j] + (P.lat[j + 1] - P.lat[j]) * f) * R_LAT;
+  }
+  const circ = (a, b, c) => {
+    const ab = Math.hypot(xs[b] - xs[a], ys[b] - ys[a]), bc = Math.hypot(xs[c] - xs[b], ys[c] - ys[b]);
+    const ca = Math.hypot(xs[a] - xs[c], ys[a] - ys[c]);
+    const area2 = Math.abs((xs[b] - xs[a]) * (ys[c] - ys[a]) - (ys[b] - ys[a]) * (xs[c] - xs[a]));
+    return area2 > 1e-6 ? ab * bc * ca / (2 * area2) : Infinity;
+  };
+  const R = new Float32Array(n).fill(Infinity);
+  const k1 = CURVE_L1 / CURVE_STEP, k2 = CURVE_L2 / CURVE_STEP;
+  for (let i = k2; i < n - k2; i++) R[i] = Math.max(circ(i - k1, i, i + k1), circ(i - k2, i, i + k2));
+  return (P.curveR = R);
+}
+
+/** 距離 D [m] 先 (今のパスの上、進む向き) の駅に止まるまでの所要時間 [s]。
+ *  今の速度から加速し、巡航速度とカーブの制限速度の小さい方を超えずに走り、一定の減速で止まるとして、
+ *  道のりに沿って速度の変化を組み立てる。半径 R [m] のカーブは √R m/s (= 3.6√R km/h) 前後で走る
+ *  (ログで、半径 300〜600 m のカーブの速度の 90% 点がほぼこの値)。今のパスの先 (別の路線) は制限なし */
+const CURVE_R_MAX = 800;               // これより緩いカーブは制限しない [m]
+function etaCurveSec(D) {
+  const P = PATHS[S.pi];
+  const vc = cruiseSpeed();
+  if (!P || S.dir === 0 || vc < 1) return etaSec(D);
+  const R = curveRadii(P);
+  const m = Math.max(2, Math.ceil(D / CURVE_STEP)), dx = D / m;
+  const v = new Float64Array(m + 1);
+  for (let i = 0; i <= m; i++) {
+    const s = P.loop ? wrapS(P, S.s + S.dir * i * dx) : S.s + S.dir * i * dx;
+    const k = Math.round(s / CURVE_STEP), r = k >= 0 && k < R.length ? R[k] : Infinity;
+    v[i] = r < CURVE_R_MAX ? Math.min(vc, CURVE_V_K * Math.sqrt(r)) : vc;
+  }
+  v[0] = S.speed;
+  for (let i = 1; i <= m; i++) v[i] = Math.min(v[i], Math.sqrt(v[i - 1] ** 2 + 2 * ACCEL * dx));
+  v[m] = 0;
+  for (let i = m - 1; i >= 1; i--) {
+    const b = v[i + 1] < ETA_DECEL_V ? ETA_DECEL_LO : ETA_DECEL_HI;
+    v[i] = Math.min(v[i], Math.sqrt(v[i + 1] ** 2 + 2 * b * dx));
+  }
+  let sec = 0;
+  for (let i = 0; i < m; i++) sec += dx / Math.max(0.3, (v[i] + v[i + 1]) / 2);
+  return sec;
 }
 
 /** 次の停車駅の到着予想 [s]。減速中は、減速を始める前 (巡航中) に出した到着予想時刻を使い続ける
  *  (減速が始まってから出し直すより、巡航中の予想の方が当たりやすいため) */
 const etaHold = { n: null, at: 0 };
 function nextEtaSec(nx, t) {
-  const e = etaSec(Math.max(1, nx.dist + stopOffset()));
+  // 次の停車駅が今のパスの上ならカーブを見て、別の路線の先 (運転系統の続き) なら単純な式で
+  const D = Math.max(1, nx.dist + stopOffset());
+  const e = nx.other ? etaSec(D) : etaCurveSec(D);
   if (isStopped()) { etaHold.n = null; return e; }
   const braking = S.est ? S.estDecel > 0 : accelNow() < -0.15;
   if (braking && etaHold.n === nx.n && etaHold.at > t) return (etaHold.at - t) / 1000;
