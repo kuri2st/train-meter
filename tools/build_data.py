@@ -538,7 +538,7 @@ def main():
     out = {
         "v": 1,
         "scale": COORD_SCALE,
-        "attribution": "国土数値情報 (鉄道データ N02-24) 国土交通省 / © OpenStreetMap contributors (ODbL)",
+        "attribution": "「国土数値情報（鉄道データ N02-24）」（国土交通省）を加工して作成 / © OpenStreetMap contributors（ODbL）",
         "lines": [{"n": l["n"], "c": l["c"]} for l in lines],
         "paths": out_paths,
     }

@@ -66,7 +66,9 @@
     <button id="startBtn" class="primary">開始</button>
     <button id="settingsBtn">設定</button>
   </footer>
+  <p class="attrib disclaimer">鉄道会社とは関係のない非公式のアプリです。表示はすべて GPS と地図データからの推定で、正確さは保証しません。停車駅や到着時刻は、駅や車内の案内で確かめてください。</p>
   <p id="attrib" class="attrib"></p>
+  <p class="attrib">路線データ（docs/data）は ODbL 1.0、プログラムは MIT ライセンスです。<a href="https://github.com/kuri2st/train-meter">ソース</a></p>
 </main>
 
 <dialog id="settings">
@@ -75,6 +77,7 @@
     <fieldset>
       <legend>走行ログ（予想や判定の改善用）</legend>
       <label><input type="checkbox" id="setLog"> 記録する（「開始」〜「停止」を 1 件として保存）</label>
+      <p class="muted small">記録はこの端末の中だけに保存され、外には送りません。書き出した CSV には位置の履歴が入るので、人に渡すときは注意してください。</p>
       <select id="logSess" class="log-sess"></select>
       <div class="log-btns">
         <button type="button" id="logExport">CSV で書き出し</button>

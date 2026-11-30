@@ -71,5 +71,22 @@ http://127.0.0.1:8765/?sim=東海道新幹線&x=10
 
 ## 出典
 
-- 国土数値情報 (鉄道データ N02-24) 国土交通省
-- © OpenStreetMap contributors (ODbL)
+- 「国土数値情報（鉄道データ N02-24）」（国土交通省）を加工して作成
+- © OpenStreetMap contributors（ODbL）
+
+## ライセンス
+
+- プログラム (`docs/` の JS・HTML・CSS、`tools/`、`android/`): MIT ライセンス (`LICENSE`)
+- 路線データ (`docs/data/` の `rail.json`・`routes.json`・`types.json`): OpenStreetMap のデータ (トンネル・運転系統) を含む派生データベースなので
+  [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) で提供する (`docs/data/LICENSE.md`)。
+  国土数値情報の部分は国土数値情報の利用規約に従う。
+
+## 免責
+
+鉄道会社とは関係のない非公式のアプリです。表示はすべて GPS と地図データからの推定で、正確さは保証しません。
+停車駅データの一部は手で作ったもので、実際と違うことがあります。停車駅や到着時刻は駅や車内の案内で確かめてください。
+
+## プライバシー
+
+位置情報は端末の中だけで使い、外部には送りません。走行ログも端末内 (IndexedDB) にだけ保存されます。
+書き出した CSV には位置の履歴が入るので、扱いに注意してください。
