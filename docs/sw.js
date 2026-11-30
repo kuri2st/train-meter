@@ -1,14 +1,29 @@
-// オフライン用キャッシュ。アプリやデータを更新したら VERSION を上げる
-const VERSION = 'train-meter-v35';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'data/rail.json', 'data/types.json', 'data/routes.json'];
+// オフライン用キャッシュ。画面 (プログラム) とデータを別々にキャッシュする。
+// - プログラムを変えたら VERSION を上げる (app.js の APP_VERSION と同じ番号)。データは取り直さない
+// - データ (docs/data) の DATA_VERSION は、中身のハッシュを tools/stamp_data.py が書き込む
+//   (build_data.py・build_routes.py の最後に自動で呼ばれる)。変わったときだけデータを取り直す
+const VERSION = 'train-meter-v36';
+const DATA_VERSION = 'feb0f643c1';
+const APP_CACHE = VERSION;
+const DATA_CACHE = 'train-meter-data-' + DATA_VERSION;
+const APP_FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon.svg'];
+const DATA_FILES = ['data/rail.json', 'data/types.json', 'data/routes.json'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    await (await caches.open(APP_CACHE)).addAll(APP_FILES);
+    // データは、同じ DATA_VERSION のキャッシュが全部そろっていれば取り直さない
+    const dc = await caches.open(DATA_CACHE);
+    const have = await Promise.all(DATA_FILES.map((f) => dc.match(f)));
+    const need = DATA_FILES.filter((f, i) => !have[i]);
+    if (need.length) await dc.addAll(need);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys()
-    .then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+    .then((keys) => Promise.all(keys.filter((k) => k !== APP_CACHE && k !== DATA_CACHE).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 

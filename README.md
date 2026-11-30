@@ -39,7 +39,9 @@ GPS が途切れた (トンネル内など) ときは、直前の速度のまま
 
 Spyder で `tools/fetch_raw.py` → `tools/build_data.py` → `tools/build_routes.py` の順に実行する。
 手作りの種別 (`tools/types_manual.json`)、直通の対応表 (`tools/route_joins.json`)、手作りの系統 (`tools/routes_manual.json`) を直したときは `build_routes.py` だけでよい。
-アプリやデータを更新したら `docs/sw.js` の `VERSION` を上げる (端末のキャッシュを更新させるため)。
+プログラム (`docs/` の JS・HTML・CSS) を変えたら `docs/sw.js` の `VERSION` (と `app.js` の `APP_VERSION`) を上げる。
+データ (`docs/data/`) の版 `DATA_VERSION` は、`build_data.py`・`build_routes.py` の最後に `tools/stamp_data.py` が中身のハッシュを書き込む (データを手で直したときは `stamp_data.py` を実行)。
+端末はデータが変わったときだけ取り直す (プログラムだけの更新なら数十 KB)。
 
 ## Android アプリのビルド
 

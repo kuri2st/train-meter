@@ -258,6 +258,8 @@ def main():
         json.dump(routes, f, ensure_ascii=False, separators=(",", ":"))
     print(f"出力: 種別のある路線 {len(out) - 1} (OSM {len(gen)}, 手作りに乗り入れ系統を追加 {len(replaced)}: {replaced})")
     print(f"  {OUT_TYPES} ({os.path.getsize(OUT_TYPES) / 1e3:.0f} kB), {OUT_ROUTES} ({os.path.getsize(OUT_ROUTES) / 1e3:.0f} kB)")
+    import stamp_data   # データが変わったら端末に取り直させる (sw.js の DATA_VERSION)
+    stamp_data.stamp()
 
 
 def is_line_name(name, lines):

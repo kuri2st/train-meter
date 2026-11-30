@@ -550,6 +550,8 @@ def main():
     print(f"出力: {OUT} ({os.path.getsize(OUT) / 1e6:.1f} MB)")
     print(f"  路線 {len(lines)}, パス {len(out_paths)}, 駅 {sum(len(p['s']) for p in out_paths)}, "
           f"トンネル区間 {n_tn} (計 {tn_len:.0f} km)")
+    import stamp_data   # データが変わったら端末に取り直させる (sw.js の DATA_VERSION)
+    stamp_data.stamp()
 
 
 def tunnel_name(tags):
