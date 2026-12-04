@@ -2,7 +2,7 @@
 // - プログラムを変えたら VERSION を上げる (app.js の APP_VERSION と同じ番号)。データは取り直さない
 // - データ (docs/data) の DATA_VERSION は、中身のハッシュを tools/stamp_data.py が書き込む
 //   (build_data.py・build_routes.py の最後に自動で呼ばれる)。変わったときだけデータを取り直す
-const VERSION = 'train-meter-v42';
+const VERSION = 'train-meter-v43';
 const DATA_VERSION = 'feb0f643c1';
 const APP_CACHE = VERSION;
 const DATA_CACHE = 'train-meter-data-' + DATA_VERSION;

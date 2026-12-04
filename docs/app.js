@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v42';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v43';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -32,6 +32,7 @@ const ISOLATED_ACC = 20;               // 推定中に単発で届いた測位�
 const STOP_V = 1.5;                     // これ未満を停止とみなす [m/s]
 const STOP_HOLD_MS = 3000;              // この時間停止が続いたら駅に着いたとみなす
 const STOP_MARGIN = 40;                 // 駅 (ホーム) の範囲からこの距離までは駅とみなす [m] (+ GPS 精度、最大 +100)
+const STOP_MARGIN_PAST = 80;            // 駅の中心を過ぎた側はこの距離まで [m] (データのホームが実際より短く、ホームの中で止まったのに 11 m 外れた)
 const STOP_RADIUS = 200;                // 範囲の無い古いデータ用: 駅の中心からの距離 [m] (+ GPS 精度)
 const LINE_KEEP_M = 50;                 // 今の路線がこの距離 (か GPS 精度の 2.5 倍) 以内にある間は、並走する別の路線へ乗り換えない [m]
 const STOP_OFF_MAX = 150;               // 止まった位置の駅の中心からのずれとして使う上限 [m]
@@ -780,7 +781,9 @@ function checkPassing(P, v) {
 function stationGap(P, st, acc) {
   const d = ringDiff(P, S.s, st.s);           // 駅の中心から見た現在位置 (パスの向き)
   if (st.b - st.a > 20) {
-    const m = STOP_MARGIN + acc;
+    // 中心を過ぎてから止まったなら駅に止まったとみてよい。手前は駅の外の信号待ちがあるので広げない
+    const past = d * S.dir > 0;
+    const m = (past ? STOP_MARGIN_PAST : STOP_MARGIN) + acc;
     return Math.max((st.a - st.s) - m - d, d - (st.b - st.s) - m);
   }
   return Math.abs(d) - (STOP_RADIUS + acc);
@@ -859,13 +862,13 @@ function stationsAhead(n) {
 
 /** 進行方向の先にある駅を、止まる駅が n 個になるまで通過駅も含めて [{n, dist, stop}] */
 /** 進む向きに見た駅の中心までの距離。中心を過ぎても、止まるまで (止まれば stopSt で外れる) か
- *  ホームの先端を STOP_MARGIN 過ぎるまでは、前方の駅 (距離 1 m) とする。前の方の車両に乗っていると
+ *  ホームの先端を STOP_MARGIN_PAST 過ぎるまでは、前方の駅 (距離 1 m) とする。前の方の車両に乗っていると
  *  入線中に中心を過ぎ、止まる前に次の駅へ切り替わっていた (上りで止まる 20 秒前、時速 15〜36 km) */
 function aheadDist(st, s, dir) {
   const d = (st.s - s) * dir;
   if (d > 0) return d;
   const far = st.b - st.a > 20 ? (dir > 0 ? st.b - st.s : st.s - st.a) : STOP_OFF_MAX;
-  return -d < far + STOP_MARGIN ? 1 : d;
+  return -d < far + STOP_MARGIN_PAST ? 1 : d;
 }
 
 function stationsAheadAll(n) {
