@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v41';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v42';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -42,7 +42,14 @@ const WALK_MAX_V = 3;                   // これを超えたら歩きではな�
 const WALK_ANCHOR_ACC = 10;             // 止まった所は GPS 精度がこれ以下のときに記録する [m]
 const WALK_STILL_V = 0.5;              // 止まった所は、直近 3 秒ほどの位置の動きがこれより遅いときに記録する [m/s]
 const WALK_MAX_MS = 5000;              // ただし WALK_MAX_V を超えたのがこれより短ければ GPS のぶれとみなす (WALK_END_V を超えたらすぐ)
-const BACK_V = 3;                       // これより遅いとき、GPS の速度の向きが進行方向と逆なら 0 とみなす [m/s]
+const STEP_SEC = 15;                    // 加速度で歩いたかを見る長さ [秒]
+const STEP_PEAKS = 15;                  // その間に歩数のような山がこれ以上
+const STEP_SM = 0.8;                    // 加速度の大きさのばらつきがこれより大きい 1 秒を、歩く揺れとみなす [m/s^2] (走行中は 0.1〜0.5)
+const STEP_SHAKE = 12;                  // 歩く揺れの秒がこれ以上
+const STEP_SLOW = 13;                   // GPS の速度が歩く速さ以下の秒がこれ以上 (一瞬の速度のぶれは許す)
+const STEP_FIX_MS = 5000;               // GPS の速度は、これより新しい測位のものだけ使う
+const STEP_LATE_MS = 10000;             // これより遅れて届いた加速度は使わない
+const BACK_V = 3;                      // これより遅いとき、GPS の速度の向きが進行方向と逆なら 0 とみなす [m/s]
 const BACK_COS = -0.5;                  // 逆とみなす向きの差 (cos。-0.5 は 120 度)
 const VPOS_MS = 3500;                   // GPS の速度が 0 付近のとき、移動距離から速度を求める区間の長さ [ms]
 const STOPLINE_HOLD_MS = 10000;         // この時間止まった所を「最後に止まった所」とし、そこに駅のある路線を調べる
@@ -85,7 +92,9 @@ const params = new URLSearchParams(location.search);
 const SIM = params.get('sim');
 const SIM_X = Math.max(1, Number(params.get('x')) || 1);
 const t0Perf = performance.now(), t0Wall = Date.now();
-const now = () => t0Wall + (performance.now() - t0Perf) * (SIM ? SIM_X : 1);
+// performance.now() はスマホがスリープしている間止まることがあり、アプリを開いたままだと時計が何分も遅れた。
+// 実際の走行では毎回端末の時刻を見る
+const now = () => (SIM ? t0Wall + (performance.now() - t0Perf) * SIM_X : Date.now());
 
 // ------------------------------------------------------------ Android アプリ (Capacitor) の中か
 const CAP = window.Capacitor;
@@ -311,6 +320,7 @@ const S = {
   arrivedAt: 0,                // 最後に駅に着いたと判定した時刻
   arrivedOff: false,           // そのとき止まった位置のずれを stopOffs に足したか
   walkAnchor: null, fastSince: 0,           // 止まった所 {lat, lon} (歩いて乗り換えたかを見るため)
+  steps: [],                   // 加速度の直近 STEP_SEC 秒 [{t, pk, sm, slow}]
   walking: false,              // 歩いて乗り換えた後、列車で走り出すまで
   walkReleased: null,          // 歩き出したときに解除したもの (表示用)
   typeLine: null,              // 種別を判定している路線 (line index)
@@ -564,6 +574,37 @@ function wrapS(P, s) {
   return P.loop ? ((s % P.len) + P.len) % P.len : Math.max(0, Math.min(P.len, s));
 }
 
+/** 歩いて乗り換えた: 乗る列車が変わるので、止まる位置のずれ・手で選んだ路線と種別・この乗車だけの停車駅の指定を解除する */
+function startWalk(note) {
+  S.walking = true;
+  const had = [S.stopOffs.length && '止まる位置の補正', S.pinnedLine != null && '路線', S.typeSel && '種別', S.stopOv.size && '停車駅の指定']
+    .filter(Boolean);
+  logEvent('walk', '', note + (had.length ? ` (${had.join('・')}を解除)` : ''));
+  S.stopOffs = [];
+  S.pinnedLine = null;
+  S.typeSel = null; S.typeLine = null;   // 種別は判定からやり直す
+  S.stopOv.clear();
+  S.walkReleased = had;
+}
+
+/** 加速度の 1 秒分の要約 (Android アプリのみ)。歩く揺れが続き、GPS の速度も歩く速さ以下なら歩いている。
+ *  走行中や停車中にスマホを持ち直すなどの揺れは 10 秒足らずで終わるので、STEP_SEC 秒を通して見る */
+function onMotion(m) {
+  logMotion(m);
+  if (!S.running || !m || !m.n) return;
+  const t = now();
+  // 画面が消えている間にまとめて届いた古い分は、そのときの速度が分からないので使わない
+  if (t - m.t > STEP_LATE_MS) { S.steps = []; return; }
+  const slow = !S.est && S.lastFix && t - S.lastFix.t < STEP_FIX_MS && S.speed < WALK_MAX_V;
+  S.steps.push({ t: m.t, pk: m.pk, sm: m.sm, slow });
+  while (S.steps.length && S.steps[0].t < m.t - STEP_SEC * 1000) S.steps.shift();
+  const w = S.steps;
+  if (S.walking || !slow || w.length < STEP_SEC) return;
+  let pk = 0, shake = 0, nSlow = 0;
+  for (const x of w) { pk += x.pk; if (x.sm > STEP_SM) shake++; if (x.slow) nSlow++; }
+  if (pk >= STEP_PEAKS && shake >= STEP_SHAKE && nSlow >= STEP_SLOW) startWalk('歩いて移動した (加速度)');
+}
+
 /** 駅の近くで一定時間止まったら、その駅に着いたとみなす (次駅の表示をその先の駅にする) */
 function updateStop(t) {
   // 一定時間止まったら、そこに駅のある路線を覚えておく (路線を見分けるのに使う。線路から離れていても調べる)
@@ -590,16 +631,7 @@ function updateStop(t) {
     // 直近の位置の動きが歩くより速ければ、GPS の速度が一瞬 0 になっただけの走行中 (発車して時速 30 km 近くで
     // 速度の抜けた測位があり、歩いたと判定した)
     else if (!S.walking && S.vPosWin != null && S.vPosWin <= WALK_MAX_V && geoDist(S.walkAnchor, S.lastFix) > WALK_M) {
-      S.walking = true;
-      // 歩いて乗り換えた: 乗る列車が変わるので、止まる位置のずれ・手で選んだ路線と種別・この乗車だけの停車駅の指定を解除する
-      const had = [S.stopOffs.length && '止まる位置の補正', S.pinnedLine != null && '路線', S.typeSel && '種別', S.stopOv.size && '停車駅の指定']
-        .filter(Boolean);
-      logEvent('walk', '', '歩いて移動した' + (had.length ? ` (${had.join('・')}を解除)` : ''));
-      S.stopOffs = [];
-      S.pinnedLine = null;
-      S.typeSel = null; S.typeLine = null;   // 種別は判定からやり直す
-      S.stopOv.clear();
-      S.walkReleased = had;
+      startWalk('歩いて移動した');
     }
   }
   const P = PATHS[S.pi];
@@ -1606,8 +1638,8 @@ async function startNative() {
     }));
     // 裏ではタイマーが間引かれるので、サービスからの 1 秒ごとの合図で推定と通知を進める
     await sub('tick', () => { tick(); updateNotification(now()); });
-    // 加速度の 1 秒ごとの要約 (今は記録するだけ。発車・停止や歩行の判定に使えるかをログで調べる)
-    await sub('motion', (m) => logMotion(m));
+    // 加速度の 1 秒ごとの要約 (記録と、歩いているかの判定)
+    await sub('motion', (m) => onMotion(m));
     await TrainLocation.start();
   } catch (e) {
     stop();
@@ -1619,7 +1651,7 @@ function start() {
   S.running = true;
   S.lastFixAt = 0; S.lastSeenAt = 0;   // 前回の測位を引きずらず「測位待ち」から始める
   S.stopOffs = [];                     // 止まる位置のずれは乗る車両で変わるので乗車ごと
-  S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.fastSince = 0; S.walking = false;
+  S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.fastSince = 0; S.walking = false; S.steps = [];
   S.typeLine = null;                   // 種別は乗車ごとに判定し直す (前の乗車の種別を別の路線へ引き継がない)
   $('startBtn').textContent = '停止';
   logStart();
