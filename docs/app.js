@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v43';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v44';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -35,6 +35,7 @@ const STOP_MARGIN = 40;                 // 駅 (ホーム) の範囲からこの
 const STOP_MARGIN_PAST = 80;            // 駅の中心を過ぎた側はこの距離まで [m] (データのホームが実際より短く、ホームの中で止まったのに 11 m 外れた)
 const STOP_RADIUS = 200;                // 範囲の無い古いデータ用: 駅の中心からの距離 [m] (+ GPS 精度)
 const LINE_KEEP_M = 50;                 // 今の路線がこの距離 (か GPS 精度の 2.5 倍) 以内にある間は、並走する別の路線へ乗り換えない [m]
+const KEEP_STILL_M = 150;               // 止まっている間は、今の路線がこの距離以内にあれば路線を外さない [m]
 const STOP_OFF_MAX = 150;               // 止まった位置の駅の中心からのずれとして使う上限 [m]
 const WALK_M = 40;                      // 止まったまま、止まった所からこれ以上離れたら歩いて乗り換えたとみなす [m] (乗り換えで 45 m 歩いた例がある)
 const WALK_ACC = 20;                    // 歩いたかどうかは GPS 精度がこれ以下のときだけ見る [m]
@@ -453,7 +454,10 @@ function onFix(fix) {
     // 最後に止まった所に今の路線の駅が無く、乗り換え先の路線にはあるときも乗り換える (並走する新幹線などに取り違えたままにならないように)
     // 歩いて乗り換えた後 (列車で走り出すまで) は、今の路線に留めない (藤沢で JR から小田急のホームへ移っても、
     // 線路が 15〜20 m しか離れていないので JR のままになり、発車後も 40 秒ほど次駅が辻堂だった)
-    if (S.pi >= 0 && !S.walking && chosen.line !== PATHS[S.pi].line && chosen.line !== S.pinnedLine &&
+    // ただし列車の速さで動き出した測位からは今の路線に留める (歩いて JR に乗り換えて発車した最初の測位で、
+    // 並走する小田急の線路が近く、そちらへ移って次駅や種別が狂った。歩行の解除はこの後の updateStop)
+    const walkingNow = S.walking && Math.max(v, fix.speed || 0) < WALK_END_V;   // 速度はならす前の GPS の値でも見る (ならした値は最初の測位で時速 10 km だった)
+    if (S.pi >= 0 && !walkingNow && chosen.line !== PATHS[S.pi].line && chosen.line !== S.pinnedLine &&
         !(lacksStopStation(PATHS[S.pi].line) && !lacksStopStation(chosen.line))) {
       const rl = S.routeNow ? routeLines(S.routeNow) : null;
       if (!(rl && rl.has(chosen.line))) {
@@ -528,7 +532,10 @@ function onFix(fix) {
     S.lastMatchAt = t;
     checkPassing(P, v);
     S.afterGap = false;
-  } else if (S.lastMatchAt && t - S.lastMatchAt > 30000) {
+  } else if (S.lastMatchAt && t - S.lastMatchAt > 30000 &&
+             // 止まっている間は、今の路線が KEEP_STILL_M 以内にあれば外さない (乗り換え駅で 7 分待つ間、
+             // 精度 10 m のまま線路から 60 m 離れた位置が続き、路線が消えていた)
+             !(v < STOP_V && S.pi >= 0 && candidates(lat, lon, KEEP_STILL_M).some((c) => c.pi === S.pi))) {
     S.pi = -1; S.dir = 0; S.alts = [];   // 線路から離れた
   }
   S.speed = v;
