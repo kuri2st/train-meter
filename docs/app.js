@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v44';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v45';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -51,6 +51,18 @@ const STEP_SHAKE = 12;                  // 歩く揺れの秒がこれ以上
 const STEP_SLOW = 13;                   // GPS の速度が歩く速さ以下の秒がこれ以上 (一瞬の速度のぶれは許す)
 const STEP_FIX_MS = 5000;               // GPS の速度は、これより新しい測位のものだけ使う
 const STEP_LATE_MS = 10000;             // これより遅れて届いた加速度は使わない
+const VIB_MOVE = 0.09;                 // GPS が無い間、加速度の大きさのばらつき (直近 VIB_MOVE_N 秒の中央値) がこれを超えたら走っている [m/s^2]
+const VIB_MOVE_N = 5;
+const VIB_MOVE_STEPS = 3;               // その間の歩数のような山がこれ以上なら歩いている揺れなので数えない
+const VIB_STILL = 0.07;                 // 直近 VIB_STILL_N 秒の中央値がこれを下回ったら止まった [m/s^2]
+const VIB_STILL_N = 8;
+const VIB_FRESH_MS = 4000;              // 揺れはこれより新しく届いたものだけ使う
+const VIB_RUN_MIN_MS = 20000;           // これより長く走った後に止まったときだけ、次の停車駅に着いたとみなす
+const VIB_SNAP_M = 3000;                // そのとき次の停車駅までがこれより近ければ、その駅に着いたとみなす [m]
+const VIB_TARGET_MIN = 200;             // 走り出したときの目標は、これより先の停車駅 [m]
+const EST_RUN_ACC = 0.7;                // 揺れで走り出したときの加速度 [m/s^2]
+const EST_RUN_V = 70 / 3.6;             // そのときの最高速度 [m/s]
+const VIB_TUNNEL_PAD = 50;              // トンネルの端からこの距離までは地下とみなす [m] (地下駅のホームの端)
 const BACK_V = 3;                      // これより遅いとき、GPS の速度の向きが進行方向と逆なら 0 とみなす [m/s]
 const BACK_COS = -0.5;                  // 逆とみなす向きの差 (cos。-0.5 は 120 度)
 const VPOS_MS = 3500;                   // GPS の速度が 0 付近のとき、移動距離から速度を求める区間の長さ [ms]
@@ -323,6 +335,8 @@ const S = {
   arrivedOff: false,           // そのとき止まった位置のずれを stopOffs に足したか
   walkAnchor: null, fastSince: 0,           // 止まった所 {lat, lon} (歩いて乗り換えたかを見るため)
   steps: [],                   // 加速度の直近 STEP_SEC 秒 [{t, pk, sm, slow}]
+  vib: [], vibMove: false,     // 揺れの直近 VIB_STILL_N 秒 [{t, sm, pk}] と、揺れから見て走っているか
+  vibRun: null,                // GPS が無い間に揺れで走り出した走行 {t0, target: 止まる位置 s}
   walking: false,              // 歩いて乗り換えた後、列車で走り出すまで
   walkReleased: null,          // 歩き出したときに解除したもの (表示用)
   typeLine: null,              // 種別を判定している路線 (line index)
@@ -491,6 +505,10 @@ function onFix(fix) {
       // バックグラウンドから戻った: 位置は測位をそのまま使い、進行方向は同じパスなら引き継ぐ
       s = chosen.s; S.sVar = Math.max(accuracy, 5) ** 2; S.anchorS = s;
       if (chosen.pi !== S.pi) dir = 0;
+    } else if (chosen.pi === S.pi && isolated && S.dir !== 0 && vibUsable(t)) {
+      // 地下で揺れから推定している間は、ぽつんと届く精度の悪い測位で位置を動かさない (地下鉄で 1 駅分ほど前後に飛び、
+      // 着いた駅が行ったり来たりした)
+      s = S.s;
     } else if (chosen.pi === S.pi) {
       // パス上の位置を予測と測位の加重平均で滑らかにする (1 次元カルマンフィルタ)
       const pv = S.sVar + (3 * dtPrev) ** 2 + 4;
@@ -515,7 +533,9 @@ function onFix(fix) {
     // 動き出しや止まる直前の GPS の向きは当てにならない (品川の発車で 185° のところ 21° だった) ので、
     // 方向が決まった後は速くなるまで向きでは逆にしない。速くても高架下などで向きだけ外れることがある
     // (浜松町で 220° のところ 332°・4°) ので、逆向きが DIR_FLIP_N 回続いたときだけ逆にする
-    if (v <= 1) { S.anchorS = s; S.dirFlipN = 0; }
+    // 推定中にぽつんと届く測位 (地下鉄で 20 秒おき・精度 100 m) は、止まっていても向きを決める手がかりにする
+    // (地下鉄の路線へ移ったときに向きが分からなくなり、速度 0 のまま次駅が出なかった)
+    if (v <= 1 && !isolated) { S.anchorS = s; S.dirFlipN = 0; }
     else if (v > (dir === 0 ? 2 : DIR_HEADING_V) && fix.heading != null && !Number.isNaN(fix.heading)) {
       const hd = Math.cos((fix.heading - chosen.bearing) * Math.PI / 180) >= 0 ? 1 : -1;
       if (dir === 0 || hd === dir) S.dirFlipN = 0;
@@ -540,7 +560,7 @@ function onFix(fix) {
   }
   S.speed = v;
   if (isolated) { updateStop(t); logFix(t, fix, 'isolated'); return; }
-  S.est = false;
+  S.est = false; S.vibRun = null;   // GPS が戻ったら揺れによる推定はやめる
   S.lastFixAt = t;
   S.lastFix = { t, lat, lon };
   pushHist(t, v, false);
@@ -602,8 +622,10 @@ function onMotion(m) {
   if (!S.running || !m || !m.n) return;
   const t = now();
   // 画面が消えている間にまとめて届いた古い分は、そのときの速度が分からないので使わない
-  if (t - m.t > STEP_LATE_MS) { S.steps = []; return; }
-  const slow = !S.est && S.lastFix && t - S.lastFix.t < STEP_FIX_MS && S.speed < WALK_MAX_V;
+  if (t - m.t > STEP_LATE_MS) { S.steps = []; S.vib = []; return; }
+  updateVib(t, m);
+  // GPS が無い (地下) ときは、推定で止まっていれば歩いているかを見る (地下鉄を降りて歩いたのに気づかなかった)
+  const slow = S.est ? S.speed < STOP_V && !S.vibRun : S.lastFix && t - S.lastFix.t < STEP_FIX_MS && S.speed < WALK_MAX_V;
   S.steps.push({ t: m.t, pk: m.pk, sm: m.sm, slow });
   while (S.steps.length && S.steps[0].t < m.t - STEP_SEC * 1000) S.steps.shift();
   const w = S.steps;
@@ -611,6 +633,55 @@ function onMotion(m) {
   let pk = 0, shake = 0, nSlow = 0;
   for (const x of w) { pk += x.pk; if (x.sm > STEP_SM) shake++; if (x.slow) nSlow++; }
   if (pk >= STEP_PEAKS && shake >= STEP_SHAKE && nSlow >= STEP_SLOW) startWalk('歩いて移動した (加速度)');
+}
+
+/** 揺れから列車が走っているか (S.vibMove) を決める。地下では停車中 0.03〜0.06、走行中 0.1〜0.3 m/s^2 だった。
+ *  歩いている揺れ (歩数のような山がある) は走行に数えない */
+function updateVib(t, m) {
+  S.vib.push({ t, sm: m.sm, pk: m.pk });
+  while (S.vib.length > VIB_STILL_N) S.vib.shift();
+  const med = (a) => { const s = a.map((x) => x.sm).sort((p, q) => p - q); return s[s.length >> 1]; };
+  const recent = S.vib.slice(-VIB_MOVE_N);
+  const steps = recent.reduce((a, x) => a + x.pk, 0);
+  if (!S.vibMove && recent.length === VIB_MOVE_N && med(recent) > VIB_MOVE && steps < VIB_MOVE_STEPS) S.vibMove = true;
+  else if (S.vibMove && S.vib.length === VIB_STILL_N && med(S.vib) < VIB_STILL) S.vibMove = false;
+}
+
+/** 揺れで走行を推定してよいか: 揺れが届いていて、トンネル (地下) の中にいるとき。
+ *  地上の駅で GPS が切れたまま待つ間は、人の動きやスマホを持ち直す揺れを走り出しと取り違え、隣の駅に着いたことになった
+ *  (停車中の 15〜35% の時間が走行の揺れと同じ大きさだった) */
+function vibUsable(t) {
+  if (!S.vib.length || t - S.vib[S.vib.length - 1].t > VIB_FRESH_MS || S.pi < 0) return false;
+  return PATHS[S.pi].tn.some((tn) => S.s >= tn.a - VIB_TUNNEL_PAD && S.s <= tn.b + VIB_TUNNEL_PAD);
+}
+
+/** GPS が無い間、揺れで走り出し・停車を推定する (地下鉄で 20 分ほど GPS が無く、推定の速度が 0 のままだった)。
+ *  走り出したら次の停車駅へ向けて加速し、その駅で止まるように減速する。揺れが止んだら、
+ *  次の停車駅の近くならその駅に着いたとみなす */
+function estByVib(t, dt) {
+  // 歩いて降りた後は、駅の中の揺れ (エスカレーターなど) を走行と取り違えるので、GPS が戻るまで使わない
+  if (!vibUsable(t) || S.dir === 0 || S.walking) { S.vibRun = null; return; }
+  if (S.vibMove) {
+    if (!S.vibRun) {
+      // 止まっていた駅から走り出すので、目標は今いる駅 (ホームの中で中心を過ぎていても前方に数える) の次の停車駅
+      const nx = stationsAhead(2).find((a) => a.dist > VIB_TARGET_MIN);
+      S.vibRun = { t0: t, target: nx ? S.s + S.dir * nx.dist : null };
+      S.estStop = null; S.estDecel = 0;   // GPS が切れた直後の減速の推定は、揺れで分かる走行で置き換える
+    }
+    const R = S.vibRun;
+    let vmax = EST_RUN_V;
+    if (R.target != null) vmax = Math.min(vmax, Math.sqrt(2 * DECEL * Math.max(0, (R.target - S.s) * S.dir)));
+    S.speed = Math.min(vmax, S.speed + EST_RUN_ACC * dt);
+  } else if (S.vibRun) {
+    // 揺れが止んだ: 止まった。しばらく走った後なら、次の停車駅に着いたとみなす (地下鉄は駅の間で止まることが少なく、
+    // 推定の位置は走り出しの見逃しなどで 1 駅分ほど遅れることがあるので、距離が離れていても駅に合わせる)
+    const R = S.vibRun;
+    if (R.target != null && t - R.t0 >= VIB_RUN_MIN_MS && (R.target - S.s) * S.dir < VIB_SNAP_M) {
+      S.s = wrapS(PATHS[S.pi], R.target);
+    }
+    S.speed = 0;
+    S.vibRun = null;
+  }
 }
 
 /** 駅の近くで一定時間止まったら、その駅に着いたとみなす (次駅の表示をその先の駅にする) */
@@ -819,6 +890,7 @@ function tick() {
     if (S.passCheck) S.passCheck.est = true;
     S.est = true;
     if (S.estDecel) S.speed = Math.max(0, S.speed - S.estDecel * dt);
+    estByVib(t, dt);
     // 停車駅へ入るところで途切れたなら、その駅で止まるように減速する
     if (S.estStop && S.estStop.pi === S.pi) {
       const D = (S.estStop.s - S.s) * S.dir;
@@ -1389,7 +1461,7 @@ function render() {
   }
 
   drawChart(t);
-  drawStrip(ahead);
+  drawStrip(ahead, aheadAll);
 }
 
 /** Android アプリの通知 (速度・次駅・到着予想) を更新する。2 秒に 1 回まで */
@@ -1575,7 +1647,7 @@ function smoothHist(pts) {
 }
 
 /** 進行方向を右にした直線の路線図 (駅・トンネル・現在位置) */
-function drawStrip(ahead) {
+function drawStrip(ahead, aheadAll) {
   const { ctx, w, h } = setupCanvas($('strip'));
   const P = PATHS[S.pi];
   if (!P || S.dir === 0) {
@@ -1600,17 +1672,26 @@ function drawStrip(ahead) {
   // 駅
   ctx.font = '11px system-ui'; ctx.textAlign = 'center';
   let lastX = -1e9, row = 0;
-  const sts = P.st.filter((st) => inView(st.s)).sort((a, b) => X(a.s) - X(b.s));
-  for (const st of sts) {
-    const x = X(st.s);
-    const stop = stopsAt(st.n);
+  // 後ろと今いる駅はこのパスから、前方は次駅の一覧 (つながる先のパスや運転系統の駅も含む) から描く。
+  // このパスの駅だけだと、パスの切れ目の手前で、その先の駅が出なかった
+  const here = S.stopSt && S.stopSt.pi === S.pi ? S.stopSt.n : null;
+  const items = P.st.filter((st) => inView(st.s) && ((st.s - S.s) * S.dir <= 0 || st.n === here))
+    .map((st) => ({ n: st.n, x: X(st.s), stop: stopsAt(st.n) }));
+  const names = new Set(items.map((it) => it.n));
+  for (const a of aheadAll || []) {
+    if (a.dist > span || names.has(a.n)) continue;
+    names.add(a.n);
+    items.push({ n: a.n, x: pad + (w - 2 * pad) * ((a.dist + behind) / (span + behind)), stop: a.stop });
+  }
+  items.sort((a, b) => a.x - b.x);
+  for (const { n, x, stop } of items) {
     ctx.beginPath(); ctx.arc(x, y, stop ? 5 : 3.5, 0, Math.PI * 2);
     if (stop) { ctx.fillStyle = '#e8edf2'; ctx.fill(); }
     else { ctx.fillStyle = '#101418'; ctx.fill(); ctx.strokeStyle = '#8b97a3'; ctx.lineWidth = 1.5; ctx.stroke(); }
     row = x - lastX < 70 ? 1 - row : 0;
     lastX = x;
     ctx.fillStyle = stop ? '#e8edf2' : '#6b7680';   // 通過駅は暗く
-    ctx.fillText(st.n, x, row ? y + 36 : y + 22);
+    ctx.fillText(n, x, row ? y + 36 : y + 22);
   }
   // 現在位置
   const cx = X(S.s);
@@ -1661,7 +1742,7 @@ function start() {
   S.running = true;
   S.lastFixAt = 0; S.lastSeenAt = 0;   // 前回の測位を引きずらず「測位待ち」から始める
   S.stopOffs = [];                     // 止まる位置のずれは乗る車両で変わるので乗車ごと
-  S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.fastSince = 0; S.walking = false; S.steps = [];
+  S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.fastSince = 0; S.walking = false; S.steps = []; S.vib = []; S.vibMove = false; S.vibRun = null;
   S.typeLine = null;                   // 種別は乗車ごとに判定し直す (前の乗車の種別を別の路線へ引き継がない)
   $('startBtn').textContent = '停止';
   logStart();
