@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v45';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v46';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -25,6 +25,7 @@ const ACCEL = 0.6;                      // 到着予想で使う加速度 [m/s^2
 const TYPE_BUTTONS_MAX = 5;             // 種別がこれより多い路線はボタンではなくプルダウン
 const SMOOTH_HALF_S = 4;               // なめらかな速度グラフの平均幅 (前後この秒数、表示はこの分遅れる)
 const GPS_LOST_MS = 3000;               // これ以上 GPS が来なければ推定に切り替え
+const FREEZE_MS = 10000;                // 合図がこれ以上途切れたら、アプリが裏で止められていたとみなす
 const ACC_LIMIT = 150;                  // これより精度が悪い測位は捨てる [m]
 const A_MAX = 1.5;                      // 速度の変化として許す加減速度 [m/s^2] (列車は通常 1 前後)
 const EST_STOP_V = 60 / 3.6;            // GPS が途切れたときこれより遅ければ、次の停車駅で止まるように推定する [m/s] (通過は時速 75 km 以上)
@@ -59,9 +60,11 @@ const VIB_STILL_N = 8;
 const VIB_FRESH_MS = 4000;              // 揺れはこれより新しく届いたものだけ使う
 const VIB_RUN_MIN_MS = 20000;           // これより長く走った後に止まったときだけ、次の停車駅に着いたとみなす
 const VIB_SNAP_M = 3000;                // そのとき次の停車駅までがこれより近ければ、その駅に着いたとみなす [m]
+const VIB_SNAP_COAST_M = 600;           // 走っている途中で GPS が切れたときは、これより近ければ [m] (地上の路線のトンネル内の信号待ちを駅としない)
 const VIB_TARGET_MIN = 200;             // 走り出したときの目標は、これより先の停車駅 [m]
 const EST_RUN_ACC = 0.7;                // 揺れで走り出したときの加速度 [m/s^2]
 const EST_RUN_V = 70 / 3.6;             // そのときの最高速度 [m/s]
+const EST_CREEP_V = 30 / 3.6;           // 減速中に GPS が切れても、揺れているうちはこの速度までしか落とさない [m/s]
 const VIB_TUNNEL_PAD = 50;              // トンネルの端からこの距離までは地下とみなす [m] (地下駅のホームの端)
 const BACK_V = 3;                      // これより遅いとき、GPS の速度の向きが進行方向と逆なら 0 とみなす [m/s]
 const BACK_COS = -0.5;                  // 逆とみなす向きの差 (cos。-0.5 は 120 度)
@@ -108,7 +111,22 @@ const SIM_X = Math.max(1, Number(params.get('x')) || 1);
 const t0Perf = performance.now(), t0Wall = Date.now();
 // performance.now() はスマホがスリープしている間止まることがあり、アプリを開いたままだと時計が何分も遅れた。
 // 実際の走行では毎回端末の時刻を見る
-const now = () => (SIM ? t0Wall + (performance.now() - t0Perf) * SIM_X : Date.now());
+const now = () => lateT || (SIM ? t0Wall + (performance.now() - t0Perf) * SIM_X : Date.now());
+
+// Android アプリが裏にいる間、画面側 (この JS) だけ止められ、サービスが取った測位が後からまとめて届くことがある
+// (20 分ぶん 1177 件が同じ 1 秒に届き、全部「今」の測位として扱っていた)。
+// 遅れて届いたものは、測った時刻に時計を戻して順に処理する
+const LATE_MS = 3000;                   // これより遅れて届いたら測った時刻で処理する
+let lateT = 0;                          // 処理中の、遅れて届いたものの時刻 (0 = 遅れていない)
+let lateSeen = 0;                       // 最後に遅れて届いたものを処理した (本当の) 時刻
+function atTime(t, fn) {
+  const real = Date.now();
+  if (!(t > 0) || real - t <= LATE_MS || t < S.startedAt) { fn(); return; }   // 開始より前の古い測位は今までどおり
+  lateT = t; lateSeen = real;
+  try { fn(); } finally { lateT = 0; }
+}
+/** 遅れて届いたものを処理している最中か (残りがまだ届くので、今の時刻での推定や通知はしない) */
+const catchingUp = () => !lateT && Date.now() - lateSeen < 1000;
 
 // ------------------------------------------------------------ Android アプリ (Capacitor) の中か
 const CAP = window.Capacitor;
@@ -312,7 +330,7 @@ function pointAt(P, s) {
 
 // ------------------------------------------------------------ 状態
 const S = {
-  running: false,
+  running: false, startedAt: 0,
   stopOv: new Map(),           // この乗車だけの停車 (true) / 通過 (false) の手の指定。駅名 → 真偽。「停止」で消す
   pi: -1, s: 0, dir: 0,       // パス, パス上の位置 [m], 進行方向 (+1 / -1 / 0=未定)
   speed: 0,                    // [m/s] (外れ値除去・加減速制限後)
@@ -346,6 +364,7 @@ const S = {
   passOutside: false,          // 直前の位置が駅の範囲の外だったか (範囲に外から入るのを見たときだけ通過を判定する)
   afterGap: false,             // バックグラウンドから戻った直後 (次の測位で位置を取り直す)
   hiddenAt: 0,
+  background: false,           // Android アプリが裏にいるか (裏でも止められないよう WebView には見えていると伝えているので、document.hidden では分からない)
   acc: null,
   est: false,                  // 推定中か
   lastFixAt: 0, lastFix: null, lastTick: 0, lastMatchAt: 0,
@@ -665,10 +684,20 @@ function estByVib(t, dt) {
     if (!S.vibRun) {
       // 止まっていた駅から走り出すので、目標は今いる駅 (ホームの中で中心を過ぎていても前方に数える) の次の停車駅
       const nx = stationsAhead(2).find((a) => a.dist > VIB_TARGET_MIN);
-      S.vibRun = { t0: t, target: nx ? S.s + S.dir * nx.dist : null };
-      S.estStop = null; S.estDecel = 0;   // GPS が切れた直後の減速の推定は、揺れで分かる走行で置き換える
+      // 走っている途中で GPS が切れたなら、速度は直前の GPS の値のまま (地上の路線の短いトンネルで、
+      // 時速 45 km も 102 km も一律に 70 km へ寄せていた)
+      const coast = S.speed >= STOP_V;
+      S.vibRun = { t0: t, target: nx ? S.s + S.dir * nx.dist : null, coast };
+      if (!coast) { S.estStop = null; S.estDecel = 0; }   // 駅から走り出した: GPS が切れた直後の減速の推定は終わり
     }
     const R = S.vibRun;
+    if (R.coast) {
+      // 減速中に切れると、その減速を続けて駅の手前で止まったことになる (停車駅の 640 m 手前で止まり、手前の通過駅に
+      // 着いたとしていた)。揺れているうちはまだ走っているので、次の停車駅までは低速で進める
+      const D = R.target != null ? (R.target - S.s) * S.dir : 0;
+      if (D > 0) S.speed = Math.max(S.speed, Math.min(EST_CREEP_V, Math.sqrt(2 * DECEL * D)));
+      return;
+    }
     let vmax = EST_RUN_V;
     if (R.target != null) vmax = Math.min(vmax, Math.sqrt(2 * DECEL * Math.max(0, (R.target - S.s) * S.dir)));
     S.speed = Math.min(vmax, S.speed + EST_RUN_ACC * dt);
@@ -676,7 +705,7 @@ function estByVib(t, dt) {
     // 揺れが止んだ: 止まった。しばらく走った後なら、次の停車駅に着いたとみなす (地下鉄は駅の間で止まることが少なく、
     // 推定の位置は走り出しの見逃しなどで 1 駅分ほど遅れることがあるので、距離が離れていても駅に合わせる)
     const R = S.vibRun;
-    if (R.target != null && t - R.t0 >= VIB_RUN_MIN_MS && (R.target - S.s) * S.dir < VIB_SNAP_M) {
+    if (R.target != null && t - R.t0 >= VIB_RUN_MIN_MS && (R.target - S.s) * S.dir < (R.coast ? VIB_SNAP_COAST_M : VIB_SNAP_M)) {
       S.s = wrapS(PATHS[S.pi], R.target);
     }
     S.speed = 0;
@@ -881,12 +910,21 @@ function recentDecel() {
 /** GPS が途切れている間、直前の速度のまま線路上を進める */
 function tick() {
   const t = now();
-  const dt = S.lastTick ? (t - S.lastTick) / 1000 : 0;
+  let dt = S.lastTick ? Math.max(0, (t - S.lastTick) / 1000) : 0;   // 遅れて届いた分を処理するときは時刻が戻る
+  if (NATIVE && S.running && !lateT) {
+    // 止められていた直後: まとめて届く測位を先に処理する (先に推定すると、止まっていた間を直前の速度で進めてしまう)
+    if (dt * 1000 > FREEZE_MS) lateSeen = Date.now();
+    if (catchingUp()) { S.lastTick = t; return; }
+  }
   S.lastTick = t;
   if (!S.running) return;
   if (!NATIVE && document.hidden) return;   // ブラウザは裏で位置が来ないので推定もしない
   if (S.lastFixAt && t - S.lastFixAt > GPS_LOST_MS) {
-    if (!S.est) { S.estDecel = recentDecel(); S.estStop = estStopTarget(); }
+    if (!S.est) {
+      S.estDecel = recentDecel(); S.estStop = estStopTarget();
+      // 途切れたと分かるまでの数秒も進んでいる (時速 90 km なら 75 m)
+      dt = Math.min((t - S.lastFixAt) / 1000, 10);
+    }
     if (S.passCheck) S.passCheck.est = true;
     S.est = true;
     if (S.estDecel) S.speed = Math.max(0, S.speed - S.estDecel * dt);
@@ -1724,13 +1762,15 @@ async function startNative() {
   // addListener は Capacitor の版や呼び方によって、Promise を返すときと登録結果をそのまま返すときがある
   const sub = (ev, fn) => Promise.resolve(TrainLocation.addListener(ev, fn)).then((h) => nativeSubs.push(h));
   try {
-    await sub('location', (l) => onFix({
+    await sub('location', (l) => atTime(l.time, () => onFix({
       lat: l.lat, lon: l.lon, accuracy: l.accuracy, speed: l.speed, heading: l.heading,
-    }));
+    })));
     // 裏ではタイマーが間引かれるので、サービスからの 1 秒ごとの合図で推定と通知を進める
-    await sub('tick', () => { tick(); updateNotification(now()); });
-    // 加速度の 1 秒ごとの要約 (記録と、歩いているかの判定)
-    await sub('motion', (m) => onMotion(m));
+    await sub('tick', (k) => atTime(k && k.t, () => { tick(); if (!lateT && !catchingUp()) updateNotification(now()); }));
+    // 加速度の 1 秒ごとの要約 (記録と、歩いているかの判定)。時刻は 1 秒の始まりなので、いつも 1.5 秒ほど後に届く
+    await sub('motion', (m) => atTime(m.t + 1500, () => onMotion(m)));
+    // 裏にいる間は描画しない。裏に回るときは、いつ終わらされてもよいようにログを書き出す
+    await sub('background', (b) => { S.background = b.on; if (b.on) logFlush(); else render(); });
     await TrainLocation.start();
   } catch (e) {
     stop();
@@ -1739,7 +1779,7 @@ async function startNative() {
 }
 
 function start() {
-  S.running = true;
+  S.running = true; S.startedAt = Date.now();
   S.lastFixAt = 0; S.lastSeenAt = 0;   // 前回の測位を引きずらず「測位待ち」から始める
   S.stopOffs = [];                     // 止まる位置のずれは乗る車両で変わるので乗車ごと
   S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.fastSince = 0; S.walking = false; S.steps = []; S.vib = []; S.vibMove = false; S.vibRun = null;
@@ -2228,7 +2268,7 @@ $('setTypes').onclick = () => { $('settings').close(); openTypeEditor(); };
     $('loading').textContent = '読み込み失敗: ' + e.message;
     return;
   }
-  setInterval(() => { tick(); if (!document.hidden) render(); }, 250);
+  setInterval(() => { tick(); if (!document.hidden && !S.background) render(); }, 250);
   render();
   const local = ['localhost', '127.0.0.1'].includes(location.hostname);
   if ('serviceWorker' in navigator && !local) navigator.serviceWorker.register('sw.js');

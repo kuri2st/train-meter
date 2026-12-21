@@ -5,6 +5,9 @@ import android.content.Intent;
 import android.location.Location;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
 import android.view.WindowManager;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
@@ -70,7 +73,9 @@ public class TrainLocationPlugin extends Plugin {
 
             @Override
             public void onHeartbeat() {
-                notifyListeners("tick", new JSObject());
+                JSObject o = new JSObject();
+                o.put("t", System.currentTimeMillis());   // 画面側が止められて遅れて届いたとき、元の時刻で処理できるように
+                notifyListeners("tick", o);
             }
 
             @Override
@@ -128,6 +133,38 @@ public class TrainLocationPlugin extends Plugin {
         } catch (Exception e) {
             call.reject("書き出せませんでした: " + e.getMessage());
         }
+    }
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private boolean background = false;
+
+    /**
+     * 裏に回ると、1 分ほどで WebView の JS が止められ、測位が表に戻ったときにまとめて届いていた
+     * (通知も止まったままになる)。記録中は WebView に「見えている」と伝えて動かし続ける。
+     * 画面の描画は要らないので、裏にいることは "background" イベントで JS に知らせる
+     */
+    @Override
+    protected void handleOnStop() {
+        background = true;
+        notifyBackground();
+        // 見えなくなった通知 (GONE) が WebView に届いた後に上書きする
+        mainHandler.postDelayed(() -> {
+            if (background && TrainLocationService.listener != null) {
+                getBridge().getWebView().dispatchWindowVisibilityChanged(View.VISIBLE);
+            }
+        }, 1000);
+    }
+
+    @Override
+    protected void handleOnStart() {
+        background = false;
+        notifyBackground();
+    }
+
+    private void notifyBackground() {
+        JSObject o = new JSObject();
+        o.put("on", background);
+        notifyListeners("background", o);
     }
 
     @Override
