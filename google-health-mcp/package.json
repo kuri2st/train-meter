@@ -1,0 +1,19 @@
+{
+  "name": "google-health-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Google Health API の歩数と運動の記録を読むための、自分専用のリモート MCP サーバー (Cloudflare Workers)",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node test/e2e.mjs"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.5.0"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}

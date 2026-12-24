@@ -1,0 +1,12 @@
+// e2e テスト用。Google の窓口を偽物にした入口で動かす
+{
+  "name": "google-health-mcp-e2e",
+  "main": "e2e-worker.js",
+  "compatibility_date": "2026-12-01",
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "e2e-local" }],
+  "vars": {
+    "ALLOWED_GOOGLE_EMAILS": "me@example.com",
+    "GOOGLE_CLIENT_ID": "cid",
+    "GOOGLE_CLIENT_SECRET": "secret"
+  }
+}
