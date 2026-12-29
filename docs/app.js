@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v46';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v47';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -23,7 +23,8 @@ const ETA_DECEL_HI = 0.45, ETA_DECEL_LO = 0.7, ETA_DECEL_V = 11;
 const CURVE_V_K = 0.9;                  // 半径 R [m] のカーブの速度を CURVE_V_K × √R [m/s] とする (到着予想用)
 const ACCEL = 0.6;                      // 到着予想で使う加速度 [m/s^2]
 const TYPE_BUTTONS_MAX = 5;             // 種別がこれより多い路線はボタンではなくプルダウン
-const SMOOTH_HALF_S = 4;               // なめらかな速度グラフの平均幅 (前後この秒数、表示はこの分遅れる)
+const OTHER_CANDS_MAX = 4;              // 種別の候補がこれ以下になったら、違う経路へ進む候補の次駅も添える
+const SMOOTH_HALF_S = 4;              // なめらかな速度グラフの平均幅 (前後この秒数、表示はこの分遅れる)
 const GPS_LOST_MS = 3000;               // これ以上 GPS が来なければ推定に切り替え
 const FREEZE_MS = 10000;                // 合図がこれ以上途切れたら、アプリが裏で止められていたとみなす
 const ACC_LIMIT = 150;                  // これより精度が悪い測位は捨てる [m]
@@ -66,6 +67,13 @@ const EST_RUN_ACC = 0.7;                // 揺れで走り出したときの加�
 const EST_RUN_V = 70 / 3.6;             // そのときの最高速度 [m/s]
 const EST_CREEP_V = 30 / 3.6;           // 減速中に GPS が切れても、揺れているうちはこの速度までしか落とさない [m/s]
 const VIB_TUNNEL_PAD = 50;              // トンネルの端からこの距離までは地下とみなす [m] (地下駅のホームの端)
+const SKY_ACC = 8;                      // GPS 精度がこれ以下の測位が
+const SKY_N = 5;                        // この回数続いたら、空の見える所にいるとみなす [回]
+const UNDER_LEN = 500;                  // そのとき、これより長いトンネルの中を走る路線を
+const UNDER_COST = 6;                   // 選びにくくする量
+const EST_DWELL_MS = 30000;             // 揺れも GPS も無い地下で、駅に着いてから発車したとみなすまで
+const COARSE_ST_M = 150;                // 地下で届く粗い位置が停車駅の中心からこれ以内なら、その駅に着いたとみなす [m] (実測のずれは 15〜80 m)
+const COARSE_NEXT_M = 200;              // 粗い位置で着いたとみなすのは、前に粗い位置で着いた駅よりこれより先の駅だけ [m]
 const BACK_V = 3;                      // これより遅いとき、GPS の速度の向きが進行方向と逆なら 0 とみなす [m/s]
 const BACK_COS = -0.5;                  // 逆とみなす向きの差 (cos。-0.5 は 120 度)
 const VPOS_MS = 3500;                   // GPS の速度が 0 付近のとき、移動距離から速度を求める区間の長さ [ms]
@@ -355,6 +363,11 @@ const S = {
   steps: [],                   // 加速度の直近 STEP_SEC 秒 [{t, pk, sm, slow}]
   vib: [], vibMove: false,     // 揺れの直近 VIB_STILL_N 秒 [{t, sm, pk}] と、揺れから見て走っているか
   vibRun: null,                // GPS が無い間に揺れで走り出した走行 {t0, target: 止まる位置 s}
+  tunRun: null,                // 揺れも GPS も無い地下での、駅ごとに止まるとみた走行 {target: 止まる位置 s, hold: 発車とみなす時刻, go: 駅から走り出したか}
+  coarse: null,                // 最後に粗い位置で着いたとみなした駅 {pi, s, n}
+  coarsePos: null,             // 最後に届いた粗い位置 {lat, lon} (同じ位置が 1〜2 分くり返し届く)
+  lostS: 0, lostV: 0,          // GPS が切れたときのパス上の位置 [m] と速度 [m/s]
+  skyN: 0,                     // GPS 精度が SKY_ACC 以下の測位が続いた回数
   walking: false,              // 歩いて乗り換えた後、列車で走り出すまで
   walkReleased: null,          // 歩き出したときに解除したもの (表示用)
   typeLine: null,              // 種別を判定している路線 (line index)
@@ -455,6 +468,11 @@ function onFix(fix) {
   // 予測位置 (推定中は tick が既に進めている)
   const pred = S.est ? S.s : S.s + S.dir * S.speed * dtPrev;
 
+  // GPS の精度が良い状態が続いていれば地上にいる。地下を走る路線は選びにくくする (横浜の JR のホームで、
+  // すぐ下の地下を通る東横線になり、発車後も 30 秒ほどそのままだった)
+  S.skyN = accuracy <= SKY_ACC && fix.speed != null ? S.skyN + 1 : 0;
+  const under = (c) => S.skyN >= SKY_N && c.line !== S.pinnedLine &&
+    PATHS[c.pi].tn.some((tn) => tn.b - tn.a >= UNDER_LEN && c.s >= tn.a && c.s <= tn.b);
   const radius = Math.min(250, Math.max(40, accuracy * 2));
   const cands = candidates(lat, lon, radius);
   let chosen = null;
@@ -476,6 +494,7 @@ function onFix(fix) {
       }
       if (PATHS[c.pi].len < 2000) cost += 1.5;   // 駅構内の引込線などの短いパスは選びにくく
       if (lacksStopStation(c.line)) cost += STOPLINE_COST;
+      if (under(c)) cost += UNDER_COST;
       if (S.pinnedLine != null && c.line === S.pinnedLine) cost -= 4;
       c.cost = cost;
     }
@@ -499,7 +518,7 @@ function onFix(fix) {
         // 今の路線は探す範囲 (radius) の外にあることもあるので、keepD まで広げて探す
         const stay = cands.find((c) => c.line === cur && c.d <= keepD) ||
           candidates(lat, lon, keepD).filter((c) => c.line === cur).sort((a, b) => a.d - b.d)[0];
-        if (stay) { stay.cost = stay.cost ?? chosen.cost; chosen = stay; }
+        if (stay && !(under(stay) && !under(chosen))) { stay.cost = stay.cost ?? chosen.cost; chosen = stay; }
       }
     }
 
@@ -520,7 +539,11 @@ function onFix(fix) {
   if (chosen) {
     const P = PATHS[chosen.pi];
     let s, dir = S.dir;
-    if (S.afterGap) {
+    const coarse = isolated && chosen.pi === S.pi ? coarseFix(fix, chosen.s, t) : null;
+    if (coarse) {
+      s = coarse.s; v = coarse.v;
+      S.anchorS = s;   // 推定が行き過ぎていて駅まで戻したとき、逆向きに動いたと取り違えないように
+    } else if (S.afterGap) {
       // バックグラウンドから戻った: 位置は測位をそのまま使い、進行方向は同じパスなら引き継ぐ
       s = chosen.s; S.sVar = Math.max(accuracy, 5) ** 2; S.anchorS = s;
       if (chosen.pi !== S.pi) dir = 0;
@@ -579,7 +602,7 @@ function onFix(fix) {
   }
   S.speed = v;
   if (isolated) { updateStop(t); logFix(t, fix, 'isolated'); return; }
-  S.est = false; S.vibRun = null;   // GPS が戻ったら揺れによる推定はやめる
+  S.est = false; S.tunRun = null; S.coarse = null; S.coarsePos = null; S.vibRun = null;   // GPS が戻ったら揺れによる推定はやめる
   S.lastFixAt = t;
   S.lastFix = { t, lat, lon };
   pushHist(t, v, false);
@@ -593,6 +616,7 @@ function onFix(fix) {
 function resetAfterGap() {
   S.lastFixAt = 0; S.lastFix = null; S.est = false;
   S.vRaw = []; S.fixes = []; S.stopSt = null; S.slowSince = 0; S.passCheck = null; S.passOutside = false; S.frozenAt = 0;
+  S.tunRun = null; S.coarse = null; S.coarsePos = null; S.skyN = 0;
   S.afterGap = true;
   logEvent('gap', '', 'バックグラウンドから復帰');
 }
@@ -713,6 +737,74 @@ function estByVib(t, dt) {
   }
 }
 
+/** 揺れが取れず (ブラウザなど)、GPS も無い地下にいるか */
+function blindTunnel() {
+  return !S.vib.length && S.pi >= 0 && S.dir !== 0 && !S.walking && inTunnel(S.s);
+}
+const inTunnel = (s) => PATHS[S.pi].tn.some((tn) => s >= tn.a - VIB_TUNNEL_PAD && s <= tn.b + VIB_TUNNEL_PAD);
+
+/** 揺れも GPS も無い地下では、地下の停車駅ごとに止まり、EST_DWELL_MS 後に発車するとみて進める
+ *  (りんかい線で 13 分間、切れる直前の時速 64 km のまま進み続け、1 駅も着いたことにならなかった)。
+ *  駅の近くで粗い位置が届けば coarseFix で合わせる */
+function estByStations(t, dt) {
+  if (!blindTunnel()) { S.tunRun = null; return; }
+  let R = S.tunRun;
+  const aim = () => {
+    // 止まるのは地下の駅だけ (地上の駅なら、その前に GPS が戻る)
+    const nx = stationsAhead(2).find((a) => a.dist > (R && R.go ? VIB_TARGET_MIN : 0));
+    if (!nx) return { end: true, target: null };
+    const s = S.s + S.dir * nx.dist;
+    return { end: false, target: !nx.other && inTunnel(s) ? s : null };
+  };
+  if (!R) {
+    if (S.speed < STOP_V) return;   // 駅で止まっている間に切れた: いつ発車するかは分からない
+    R = S.tunRun = { hold: 0, go: false, target: S.estStop && S.estStop.pi === S.pi ? S.estStop.s : null };
+    if (R.target == null) R.target = aim().target;
+    S.estStop = null; S.estDecel = 0;
+  }
+  if (R.hold) {
+    S.speed = 0;
+    if (t < R.hold) return;
+    R.go = true;
+    const a = aim();
+    if (a.end) return;   // 終点
+    R.hold = 0; R.target = a.target;
+  }
+  let vmax = R.go ? Math.min(EST_RUN_V, S.speed + EST_RUN_ACC * dt) : S.speed;
+  if (R.target != null) {
+    const D = (R.target - S.s) * S.dir;
+    if (D <= 3) { S.speed = 0; R.hold = t + EST_DWELL_MS; return; }
+    vmax = Math.min(vmax, Math.sqrt(2 * DECEL * D));
+  }
+  S.speed = vmax;
+}
+
+/** 揺れも GPS も無い地下でぽつんと届いた粗い位置 (精度 100 m ほど) の扱い。{s, v} を返す (null なら普通の測位として扱う)。
+ *  精度 100 m の位置は駅に着いたころに届き、次の位置が届くまで 1〜2 分同じ位置がくり返されるので、
+ *  停車駅の近くの新しい位置なら着いたとみなし、くり返しは使わない */
+function coarseFix(fix, s, t) {
+  if (!blindTunnel()) return null;
+  const same = S.coarsePos && S.coarsePos.lat === fix.lat && S.coarsePos.lon === fix.lon;
+  const stay = { s: S.s, v: S.speed };
+  if (same) return stay;
+  // GPS が切れてすぐなら、切れたときの速度から普通に減速してその位置で止まれるだけの時間がたつまで待つ
+  // (時速 88 km で通過した成城学園前の短いトンネルで、着いたことになった)
+  if (!S.coarse && (t - S.lastFixAt) / 1000 < Math.abs(s - S.lostS) / Math.max(S.lostV, 1) + S.lostV / (2 * DECEL)) return stay;
+  S.coarsePos = { lat: fix.lat, lon: fix.lon };
+  const from = S.coarse && S.coarse.pi === S.pi ? S.coarse.s + S.dir * COARSE_NEXT_M : S.lostS;
+  const P = PATHS[S.pi];
+  let st = null;
+  for (const x of P.st) {
+    if ((x.s - from) * S.dir < 0 || Math.abs(x.s - s) > COARSE_ST_M || !stopsAt(x.n)) continue;
+    if (!st || Math.abs(x.s - s) < Math.abs(st.s - s)) st = x;
+  }
+  if (!st) return stay;   // 駅でない所の粗い位置は、前の位置が遅れて届いたものと見分けられない
+  S.coarse = { pi: S.pi, s: st.s, n: st.n };
+  S.tunRun = { hold: t + EST_DWELL_MS, go: false, target: null };
+  S.estStop = null; S.estDecel = 0;
+  return { s: st.s, v: 0 };
+}
+
 /** 駅の近くで一定時間止まったら、その駅に着いたとみなす (次駅の表示をその先の駅にする) */
 function updateStop(t) {
   // 一定時間止まったら、そこに駅のある路線を覚えておく (路線を見分けるのに使う。線路から離れていても調べる)
@@ -758,14 +850,15 @@ function updateStop(t) {
   if (best) {
     if (!S.stopSt || S.stopSt.n !== best.n) {
       const off = (S.s - best.s) * (S.dir || 1);
-      logEvent('arrive', best.n, S.est ? `推定 (GPS なし)` : `中心から ${Math.round(off)} m`);
+      logEvent('arrive', best.n, S.est ? (S.coarse && S.coarse.n === best.n ? '推定 (粗い位置)' : '推定 (GPS なし)') : `中心から ${Math.round(off)} m`);
       S.arrivedAt = t;
       // 推定で止めた位置は測っていないので、止まる位置のずれには使わない
       S.arrivedOff = S.dir !== 0 && Math.abs(off) <= STOP_OFF_MAX && !S.walking && !S.est;
       if (S.arrivedOff) S.stopOffs.push(off);
     }
     S.stopSt = { pi: S.pi, s: best.s, a: best.a, b: best.b, n: best.n };
-    typeEvidence(best.n, true);
+    // 揺れも位置も無く、止まるはずとみて止めただけの駅は、種別の手がかりにしない
+    if (!(S.tunRun && !(S.coarse && S.coarse.n === best.n))) typeEvidence(best.n, true);
   }
 }
 
@@ -825,14 +918,27 @@ const typeStops = (T, ty, name) => T.types[ty] === 'all' || T.types[ty].includes
 const typeShort = (T, ty) => (T.short && T.short[ty]) || ty;
 
 /** 表示に使う種別: 手動で選んだもの、自動で 1 つに絞れたもの、どちらでもなければ null */
+let typeAs = null;   // 駅の並びを求める間だけ、種別をこれとみなす (withType)
 function currentType(T) {
   if (!T) return null;
+  if (typeAs) return typeAs;
   if (S.typeSel) return S.typeSel;
   if (S.typeCands.length === 1) return S.typeCands[0];
   // 特急は優先度を下げる: 特急以外の候補が 1 つだけ残っていればそれにする
   const ex = new Set(T.express || []);
   const normal = S.typeCands.filter((c) => !ex.has(c));
   return normal.length === 1 ? normal[0] : null;
+}
+
+function withType(ty, fn) {
+  typeAs = ty;
+  try { return fn(); } finally { typeAs = null; }
+}
+/** 種別が決まっていないときの、特急以外の候補 (特急しか無ければ特急)。一覧の順 */
+function normalCands(T) {
+  const ex = new Set(T.express || []), all = T.order.filter((c) => S.typeCands.includes(c));
+  const normal = all.filter((c) => !ex.has(c));
+  return normal.length ? normal : all;
 }
 
 /** その駅に止まるか (種別が決まっていなければ、候補のどれかが止まれば止まる扱い) */
@@ -921,7 +1027,7 @@ function tick() {
   if (!NATIVE && document.hidden) return;   // ブラウザは裏で位置が来ないので推定もしない
   if (S.lastFixAt && t - S.lastFixAt > GPS_LOST_MS) {
     if (!S.est) {
-      S.estDecel = recentDecel(); S.estStop = estStopTarget();
+      S.estDecel = recentDecel(); S.estStop = estStopTarget(); S.lostS = S.s; S.lostV = S.speed;
       // 途切れたと分かるまでの数秒も進んでいる (時速 90 km なら 75 m)
       dt = Math.min((t - S.lastFixAt) / 1000, 10);
     }
@@ -929,6 +1035,7 @@ function tick() {
     S.est = true;
     if (S.estDecel) S.speed = Math.max(0, S.speed - S.estDecel * dt);
     estByVib(t, dt);
+    estByStations(t, dt);
     // 停車駅へ入るところで途切れたなら、その駅で止まるように減速する
     if (S.estStop && S.estStop.pi === S.pi) {
       const D = (S.estStop.s - S.s) * S.dir;
@@ -988,7 +1095,56 @@ function aheadDist(st, s, dir) {
   return -d < far + STOP_MARGIN_PAST ? 1 : d;
 }
 
+/** 種別が決まっていない間は、候補のうち 1 つ (代表) が通る経路で並べ、止まるかどうかは候補のどれかが止まれば止まる扱いにする。
+ *  経路まで候補を混ぜると、どの列車とも違う並びになった (東海道本線と湘南新宿ラインの快速が候補のとき、
+ *  横浜の次が武蔵小杉、その次が品川。湘南新宿ラインの快速と特別快速が候補のとき、西大井の次が品川) */
 function stationsAheadAll(n) {
+  return leadRoute(n).list;
+}
+
+/** 種別が決まっていないとき、駅の並びの代表にする候補とその並び {lead, list}。
+ *  一覧の順で、今の路線をそのまま進むものを優先する (別の路線へ離れる系統を代表にすると、離れた先の駅が並ぶ)。
+ *  代表の並びが途中で終わり、候補を混ぜた並びより止まる駅が少なくなるものは使わない。どれもだめなら混ぜた並び (lead は null) */
+function leadRoute(n) {
+  const mixed = stationsOnRoute(n);
+  const T = lineTypes(), P = PATHS[S.pi];
+  if (!T || S.dir === 0 || currentType(T)) return { lead: null, list: mixed };
+  const need = mixed.filter((a) => a.stop).length;
+  const cands = normalCands(T), leaves = new Map(cands.map((c) => [c, withType(c, () => !!routeContinuation(P))]));
+  for (const lead of [...cands.filter((c) => !leaves.get(c)), ...cands.filter((c) => leaves.get(c))]) {
+    const list = [];
+    let stops = 0;
+    for (const a of withType(lead, () => stationsOnRoute(n))) {
+      if (stops >= n) break;
+      const stop = a.other ? a.stop : stopsAt(a.n);   // 系統が離れた先の駅は、今の路線の種別の表には無い
+      list.push({ ...a, stop });
+      if (stop) stops++;
+    }
+    if (stops >= need) return { lead, list };
+  }
+  return { lead: null, list: mixed };
+}
+
+/** 代表と違う経路へ進む候補 [{types: [種別], after: 直前の駅 (無ければ null), n: その次に止まる駅}] */
+function otherRoutes(list) {
+  const { lead } = leadRoute(5);
+  if (!lead || !list.length) return [];
+  const names = new Set(list.map((a) => a.n)), end = list[list.length - 1].dist, res = [];
+  for (const c of normalCands(lineTypes())) {
+    if (c === lead) continue;
+    let after = null;
+    for (const a of withType(c, () => stationsOnRoute(5))) {
+      if (!a.stop || a.dist > end) continue;
+      if (names.has(a.n)) { after = a.n; continue; }
+      const same = res.find((r) => r.n === a.n && r.after === after);
+      if (same) same.types.push(c); else res.push({ types: [c], after, n: a.n });
+      break;
+    }
+  }
+  return res;
+}
+
+function stationsOnRoute(n) {
   const P = PATHS[S.pi];
   if (!P || S.dir === 0) return [];
   const out = [];
@@ -1194,16 +1350,32 @@ function routeContinuation(P) {
   const sOf = (nm) => { const st = P.st.find((x) => x.n === nm); return st ? st.s : null; };
   const idx = [];
   seq.forEach(([l, nm], i) => { if (l === lab && sOf(nm) != null) idx.push(i); });
-  if (idx.length < 2) return null;
+  if (!idx.length) return null;
   // 系統の並びの向きと進行方向が合っているか (並びの先頭→末尾がパス上で進行方向か)
   const i0 = idx[0], i1 = idx[idx.length - 1];
-  const fwd = (sOf(seq[i1][1]) - sOf(seq[i0][1])) * S.dir > 0;
+  let fwd = (sOf(seq[i1][1]) - sOf(seq[i0][1])) * S.dir > 0;
+  if (idx.length === 1) {
+    // このパスに系統の駅が 1 つだけ (湘南新宿ラインの快速は、品鶴線のパスでは武蔵小杉だけ) なら、
+    // 並びの前後の駅のうち、進むと近づく方へ向かっている
+    const here = pointAt(P, S.s), ahead = pointAt(P, Math.max(0, Math.min(P.len, S.s + S.dir * 200)));
+    const gain = (e) => { const q = e && STATION_POS.get(`${e[0]}|${e[1]}`); return q ? geoDist(ahead, q) - geoDist(here, q) : Infinity; };
+    const ga = gain(seq[i0 + 1]), gb = gain(seq[i0 - 1]);
+    if (Math.min(ga, gb) >= 0) return null;
+    fwd = ga < gb;
+  }
   const exit = fwd ? i1 : i0;
   const next = fwd ? seq.slice(exit + 1) : seq.slice(0, exit).reverse();
   if (!next.some(([l]) => l !== lab)) return null;   // この路線で終わる
   const endName = seq[exit][1], sEnd = sOf(endName);
   const dEnd = (sEnd - S.s) * S.dir;
-  if (dEnd < -200) return null;                       // 離れる駅を過ぎた (路線の当てはめが切り替わるまで)
+  if (dEnd < -200) {
+    // 離れる駅を過ぎた。系統の次の駅に近づいている間は、まだその途中とみなす (湘南新宿ラインの快速は武蔵小杉の次が
+    // 山手線の大崎。その間の西大井を過ぎると、今の路線をそのまま進む品川が次になっていた)
+    const nx = next.map(([l, nm]) => l !== lab && STATION_POS.get(`${l}|${nm}`)).find((p) => p);
+    const here = pointAt(P, S.s), end = pointAt(P, sEnd), ahead = pointAt(P, Math.max(0, Math.min(P.len, S.s + S.dir * 200)));
+    if (!nx || geoDist(here, nx) >= geoDist(end, nx) || geoDist(ahead, nx) >= geoDist(here, nx)) return null;
+    return { dEnd: 0, endName, endPos: { pi: S.pi, s: S.s, ...here }, next };
+  }
   return { dEnd: Math.max(0, dEnd), endName, endPos: { pi: S.pi, s: sEnd, ...pointAt(P, sEnd) }, next };
 }
 
@@ -1424,7 +1596,7 @@ function render() {
   else if (!S.lastFixAt) status = S.lastSeenAt
     ? `測位待ち… 届いた位置の精度が ±${Math.round(S.acc)} m で粗すぎる（±${ACC_LIMIT} m 以内を待っています）`
     : '測位待ち… 位置がまだ届きません（屋内では取れないことがあります）';
-  else if (S.est) status = `GPS 途切れ ${Math.round((t - S.lastFixAt) / 1000)} 秒 — 直前の速度で推定中`;
+  else if (S.est) status = `GPS 途切れ ${Math.round((t - S.lastFixAt) / 1000)} 秒 — ${S.tunRun ? '駅ごとに止まるとみて' : '直前の速度で'}推定中`;
   else status = `GPS 精度 ±${Math.round(S.acc)} m` + (SIM ? `（模擬走行 ×${SIM_X}）` : '');
   $('status').textContent = status;
 
@@ -1482,6 +1654,13 @@ function render() {
   $('following').innerHTML =
     ahead.slice(1, 1 + Math.max(0, FOLLOW_MAX - passRows))
       .map((a) => `<li><span>${esc(a.n)}</span><span>${fmtDist(stopDist(a))}</span></li>`).join('');
+  // 種別が決まっていないとき、上の並びと違う方へ進む候補も添える。種別の候補が多いうちは出さない
+  const shown = new Set(ahead.slice(0, 1 + Math.max(0, FOLLOW_MAX - passRows)).map((a) => a.n));
+  const TT = lineTypes();
+  const others = TT && S.typeCands && normalCands(TT).length <= OTHER_CANDS_MAX
+    ? otherRoutes(aheadAll).filter((o) => o.after == null || shown.has(o.after)) : [];
+  $('otherRoutes').textContent = others.map((o) =>
+    `${o.types.map((c) => typeShort(TT, c)).join('・')} なら ${o.after ? o.after + ' の次は' : '次は'} ${o.n}`).join('\n');
 
   // トンネル
   const ti = tunnelInfo(ahead.length ? ahead[0].dist : null);
@@ -1783,6 +1962,7 @@ function start() {
   S.lastFixAt = 0; S.lastSeenAt = 0;   // 前回の測位を引きずらず「測位待ち」から始める
   S.stopOffs = [];                     // 止まる位置のずれは乗る車両で変わるので乗車ごと
   S.stopLines = null; S.stopLinesAt = 0; S.frozenAt = 0; S.arrivedAt = 0; S.arrivedOff = false; S.walkAnchor = null; S.fastSince = 0; S.walking = false; S.steps = []; S.vib = []; S.vibMove = false; S.vibRun = null;
+  S.tunRun = null; S.coarse = null; S.coarsePos = null; S.skyN = 0;
   S.typeLine = null;                   // 種別は乗車ごとに判定し直す (前の乗車の種別を別の路線へ引き継がない)
   $('startBtn').textContent = '停止';
   logStart();
