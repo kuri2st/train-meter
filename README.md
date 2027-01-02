@@ -7,6 +7,7 @@
 - 種別 (各停・急行など) の停車駅だけを次駅に表示。種別は止まった駅・通過した駅から自動で判定し、ボタンで手動でも選べる。種別と停車駅は、種別ボタンの ✎ (または 設定 → 種別と停車駅の編集) で、縦の路線図の駅をタップして自分で設定する (ブラウザに保存。書き出し・読み込みで別の端末へ移せる)
 - 進行方向の次駅と、その先の駅までの残り距離・到着予想時刻。次駅の欄をタップすると先の駅が通過駅も含めて並び、駅ごとに停車・通過をこの乗車だけ変えられる (同じはやぶさでも停車駅が違う列車など。「停止」で消える)
 - トンネル情報 (トンネル内か・名前・全長 / 出口までの距離 / 次のトンネル / 次駅までのトンネル数・合計長)
+- 現在地の都道府県と市区町村 (政令指定都市は区まで)。線路上の位置から端末内のデータで引くので、圏外やトンネルの中でも出る。位置は外に送らない
 
 GPS が途切れた (トンネル内など) ときは、直前の速度のまま線路に沿って進んだと仮定して推定し、橙色で表示する。
 
@@ -38,12 +39,14 @@ Safari で開く。iOS 16.4 以降を想定 (実機での確認はまだ)。
 | `docs/data/rail.json` | 路線・駅・トンネルのデータ (build_data.py の出力) |
 | `docs/data/types.json` | 路線ごとの種別と停車駅の初期値 (build_routes.py の出力。アプリの「種別と停車駅の編集」で端末ごとに上書きできる) |
 | `docs/data/routes.json` | 運転系統 (京浜東北線・根岸線 など) ごとの停車駅の並び。正式路線をまたいで次駅を出すのに使う |
+| `docs/data/cities.json` | 沿線の市区町村 (build_cities.py の出力)。`rail.json` のパスの順番と距離に合わせてある |
 | `tools/build_routes.py` | OSM の運転系統 (route) から `types.json` と `routes.json` を作る |
 | `tools/types_manual.json` | 手作りの種別と停車駅 (小田急など)。手作りがある路線は手作りを残し、OSM からはほかの路線へ乗り入れる系統だけを足す |
 | `tools/route_joins.json` | 直通の対応表。OSM で別の route になっている直通運転 (京浜東北線 + 根岸線) をつなぐ |
 | `tools/routes_manual.json` | 手作りの運転系統。OSM に無い系統 (湘南新宿ラインの快速・特別快速) を停車駅の並びで書く |
-| `tools/fetch_raw.py` | 元データの取得 (国土数値情報 N02-24、OSM の鉄道トンネル) |
+| `tools/fetch_raw.py` | 元データの取得 (国土数値情報 N02-24・N03-2025、OSM の鉄道トンネル) |
 | `tools/build_data.py` | 元データを `rail.json` に加工 |
+| `tools/build_cities.py` | 行政区域データから `cities.json` を作る |
 | `raw/` | 元データ (git 管理外) |
 | `android/` | Android アプリ (Capacitor)。中身は `docs/` の Web アプリ |
 | `android/app/src/main/java/.../TrainLocationService.java` | GPS を取り続けるフォアグラウンドサービスと通知 |
@@ -51,10 +54,10 @@ Safari で開く。iOS 16.4 以降を想定 (実機での確認はまだ)。
 
 ## データの作り直し
 
-Spyder で `tools/fetch_raw.py` → `tools/build_data.py` → `tools/build_routes.py` の順に実行する。
+Spyder で `tools/fetch_raw.py` → `tools/build_data.py` → `tools/build_cities.py` → `tools/build_routes.py` の順に実行する。
 手作りの種別 (`tools/types_manual.json`)、直通の対応表 (`tools/route_joins.json`)、手作りの系統 (`tools/routes_manual.json`) を直したときは `build_routes.py` だけでよい。
 プログラム (`docs/` の JS・HTML・CSS) を変えたら `docs/sw.js` の `VERSION` (と `app.js` の `APP_VERSION`) を上げる。
-データ (`docs/data/`) の版 `DATA_VERSION` は、`build_data.py`・`build_routes.py` の最後に `tools/stamp_data.py` が中身のハッシュを書き込む (データを手で直したときは `stamp_data.py` を実行)。
+データ (`docs/data/`) の版 `DATA_VERSION` は、`build_data.py`・`build_cities.py`・`build_routes.py` の最後に `tools/stamp_data.py` が中身のハッシュを書き込む (データを手で直したときは `stamp_data.py` を実行)。
 端末はデータが変わったときだけ取り直す (プログラムだけの更新なら数十 KB)。
 
 ## Android アプリのビルド

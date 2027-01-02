@@ -29,41 +29,44 @@
     <div id="typeChips" class="chips"></div>
   </section>
 
-  <section class="speed">
-    <div class="speed-main"><span id="speed">--</span><span class="unit">km/h</span></div>
-    <div id="status" class="status">「開始」を押してください</div>
-  </section>
+  <!-- 測位待ちやエラーなど、長い知らせがあるときだけ出す -->
+  <div id="status" class="status">「開始」を押してください</div>
 
-  <section class="card chart-card">
-    <div class="card-head"><span>速度履歴</span><span id="histLabel" class="muted"></span></div>
-    <canvas id="chart"></canvas>
-    <div class="chart-legend"><span><i class="raw"></i>測位ごと</span><span><i class="smooth"></i>なめらか（約4秒遅れ）</span></div>
-  </section>
+  <div class="duo duo-speed">
+    <section class="card chart-card">
+      <div class="card-head"><span>速度履歴</span><span id="histLabel" class="muted"></span></div>
+      <canvas id="chart"></canvas>
+      <div class="chart-legend"><span><i class="raw"></i>測位ごと</span><span><i class="smooth"></i>なめらか（約4秒遅れ）</span></div>
+    </section>
+    <section class="card speed" id="speedCard">
+      <div id="speed">--</div>
+      <div class="unit">km/h</div>
+      <div id="gpsNote" class="gps-note"></div>
+    </section>
+  </div>
 
-  <section class="card tappable" id="nextCard" title="タップで停車駅を変更">
-    <div class="card-head"><span>次駅 <span class="muted">（タップで停車駅を変更）</span></span><span id="dirLabel" class="muted"></span></div>
-    <ol id="passing" class="following before"></ol>
-    <div class="next">
+  <div class="duo duo-next">
+    <section class="card tappable" id="nextCard" title="タップで停車駅を変更">
+      <div class="card-head"><span>次駅 <span class="muted small" title="タップで停車駅を変更">✎</span></span><span id="dirLabel" class="muted"></span></div>
+      <ol id="passing" class="following before"></ol>
       <div id="nextName" class="next-name">--</div>
-      <div class="next-nums">
-        <div><span id="nextDist" class="big">--</span></div>
-        <div class="muted">到着予想 <span id="nextEta">--</span></div>
-        <div id="nextOff" class="muted small"></div>
-      </div>
-    </div>
-    <ol id="following" class="following"></ol>
-    <div id="otherRoutes" class="muted small other-routes"></div>
-  </section>
-
-  <section class="card" id="tunnelCard">
-    <div class="card-head"><span>トンネル</span></div>
-    <dl class="tunnel">
-      <div data-key="tnInside"><dt>現在</dt><dd id="tnInside">--</dd></div>
-      <div data-key="tnExit"><dt>出口まで</dt><dd id="tnExit">--</dd></div>
-      <div data-key="tnNext"><dt>次のトンネル</dt><dd id="tnNext">--</dd></div>
-      <div data-key="tnSection"><dt>次駅までの区間</dt><dd id="tnSection">--</dd></div>
-    </dl>
-  </section>
+      <div class="next-dist"><span id="nextDist" class="big">--</span><span id="nextOff" class="muted small"></span></div>
+      <div class="muted small">到着 <span id="nextEta" class="next-eta">--</span></div>
+      <ol id="following" class="following"></ol>
+      <div id="otherRoutes" class="muted small other-routes"></div>
+    </section>
+    <section class="card" id="infoCard">
+      <div class="card-head"><span>現在地</span></div>
+      <div id="pref" class="pref"></div>
+      <div id="city" class="city">--</div>
+      <dl class="tunnel" id="tunnelList">
+        <div><dt>トンネル</dt><dd id="tnInside">--</dd></div>
+        <div><dt>出口まで</dt><dd id="tnExit">--</dd></div>
+        <div><dt>次のトンネル</dt><dd id="tnNext">--</dd></div>
+        <div><dt>次駅までのトンネル</dt><dd id="tnSection">--</dd></div>
+      </dl>
+    </section>
+  </div>
 
   <section class="card strip-card">
     <canvas id="strip"></canvas>

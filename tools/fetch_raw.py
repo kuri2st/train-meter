@@ -5,12 +5,14 @@ train-meter 元データ取得スクリプト
 1. 国土数値情報 鉄道データ (N02-24) の zip を取得して展開
 2. OpenStreetMap の鉄道トンネル (tunnel=*) を Overpass API から日本を分割して取得
 3. OpenStreetMap の運転系統 (route relation) と停車駅を同じく分割して取得
+4. 国土数値情報 行政区域データ (N03-2025) の zip を取得 (沿線の市区町村用)
 
 Spyder で実行する想定。取得済みのファイルはスキップするので、途中で止めても再実行で続きから取れる。
 出力先: <リポジトリ>/raw/  (git 管理外)
 """
 import json
 import os
+import shutil
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +26,9 @@ OSM_DIR = os.path.join(RAW, "osm_tunnels")
 N02_URL = "https://nlftp.mlit.go.jp/ksj/gml/data/N02/N02-24/N02-24_GML.zip"
 N02_ZIP = os.path.join(RAW, "N02-24_GML.zip")
 N02_DIR = os.path.join(RAW, "N02-24")
+
+N03_URL = "https://nlftp.mlit.go.jp/ksj/gml/data/N03/N03-2025/N03-20250101_GML.zip"
+N03_ZIP = os.path.join(RAW, "N03-20250101_GML.zip")
 
 # 本家が混んでいるときは次のサーバーを試す (どれも同じ OSM データ)
 OVERPASS_URLS = [
@@ -68,6 +73,18 @@ def fetch_n02():
         with zipfile.ZipFile(N02_ZIP) as z:
             z.extractall(N02_DIR)
         print("  展開しました:", N02_DIR)
+
+
+def fetch_n03():
+    """行政区域 (約 630 MB)。大きいので少しずつ書き、終わってから正しい名前にする。展開はしない"""
+    if os.path.exists(N03_ZIP):
+        print("N03-2025 zip は取得済み")
+        return
+    print("国土数値情報 N03-2025 を取得中 ... (約 630 MB)")
+    req = urllib.request.Request(N03_URL, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=360) as res, open(N03_ZIP + ".part", "wb") as f:
+        shutil.copyfileobj(res, f, 1 << 20)
+    os.replace(N03_ZIP + ".part", N03_ZIP)
 
 
 def fetch_osm_tunnels():
@@ -145,6 +162,7 @@ def fetch_osm_routes():
 
 if __name__ == "__main__":
     fetch_n02()
+    fetch_n03()
     fetch_osm_tunnels()
     fetch_osm_routes()
     print("完了")

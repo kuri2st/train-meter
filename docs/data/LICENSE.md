@@ -1,8 +1,9 @@
 # 路線データのライセンス
 
-このフォルダの `rail.json`・`routes.json`・`types.json` は、次のデータを加工して作った派生データベースです。
+このフォルダの `rail.json`・`routes.json`・`types.json`・`cities.json` は、次のデータを加工して作った派生データベースです。
 
 - 「国土数値情報（鉄道データ N02-24）」（国土交通省）— 路線・駅
+- 「国土数値情報（行政区域データ N03-2025）」（国土交通省、[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ja)）— 沿線の市区町村
 - © OpenStreetMap contributors — トンネル・運転系統 (route)
 
 OpenStreetMap のデータを含むため、このデータベースは

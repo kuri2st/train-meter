@@ -19,7 +19,7 @@ html, body { margin: 0; background: var(--bg); color: var(--fg);
   --sa-left: var(--safe-area-inset-left, env(safe-area-inset-left, 0px));
 }
 #app { max-width: 560px; margin: 0 auto;
-  padding: 0 calc(12px + var(--sa-right)) calc(24px + var(--sa-bottom)) calc(12px + var(--sa-left)); }
+  padding: 0 calc(12px + var(--sa-right)) calc(76px + var(--sa-bottom)) calc(12px + var(--sa-left)); }   /* 下は固定のボタンの分 */
 /* 路線名と現在時刻は、下へスクロールしても画面の上に残す */
 .top-bar { position: sticky; top: 0; z-index: 5; background: var(--bg);
   margin: 0 calc(-12px - var(--sa-right)) 0 calc(-12px - var(--sa-left));
@@ -44,13 +44,21 @@ html, body { margin: 0; background: var(--bg); color: var(--fg);
   border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 0.85rem; max-width: 60vw; }
 .chips .type-select.on { border-color: var(--accent); color: var(--accent); }
 
-.speed { text-align: center; margin: 6px 0 10px; }
-.speed-main { font-variant-numeric: tabular-nums; line-height: 1; }
-#speed { font-size: 5.2rem; font-weight: 700; }
-.speed .unit { font-size: 1.2rem; margin-left: 6px; color: var(--muted); }
-.speed.est #speed { color: var(--est); }
-.status { color: var(--muted); font-size: 0.85rem; margin-top: 4px; }
-.speed.est .status { color: var(--est); }
+/* 2 列の段: 速度履歴 | 速度、次駅 | 現在地・トンネル */
+.duo { display: grid; gap: 8px; margin-bottom: 8px; }
+.duo > .card { margin-bottom: 0; min-width: 0; }
+.duo-speed { grid-template-columns: 7fr 3fr; margin-top: 8px; }
+.duo-next { grid-template-columns: 11fr 9fr; min-height: 200px; }
+.duo .card { padding: 8px 10px; }
+
+.speed { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+.duo .speed { padding: 8px 4px; }
+#speed { font-size: 3.2rem; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+.speed .unit { font-size: 1rem; color: var(--muted); }
+.gps-note { white-space: pre-line; color: var(--muted); font-size: 0.75rem; margin-top: 8px; }
+.speed.est #speed, .speed.est .gps-note { color: var(--est); }
+.status { color: var(--muted); font-size: 0.85rem; margin-top: 8px; text-align: center; }
+.status:empty { display: none; }
 
 .card { background: var(--card); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
 .card-head { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 8px; font-size: 0.9rem;
@@ -60,30 +68,47 @@ html, body { margin: 0; background: var(--bg); color: var(--fg);
 #dirLabel { margin-left: auto; text-align: right; }
 #dirLabel.walk { color: var(--accent); font-weight: 700; font-size: 0.9rem; }
 canvas { display: block; width: 100%; }
-#chart { height: 150px; }
+#chart { height: 112px; }
 #strip { height: 92px; }
 
-.next { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.next-name { font-size: 1.6rem; font-weight: 700; }
-.next-nums { text-align: right; }
-.big { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.next-name { font-size: 1.5rem; font-weight: 700; line-height: 1.25; }
+.next-dist { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
+.next-eta { font-size: 0.9rem; color: var(--fg); font-variant-numeric: tabular-nums; }
+.big { font-size: 1.5rem; font-weight: 700; line-height: 1.25; font-variant-numeric: tabular-nums; }
 .following { list-style: none; padding: 0; margin: 8px 0 0; font-size: 0.9rem; }
 .following.before { margin: 0 0 6px; }
 .following.before:empty { display: none; }
 .following li.pass { color: var(--muted); }
 .following li.pass em { font-style: normal; font-size: 0.75rem; border: 1px solid #5b6875; border-radius: 4px;
   padding: 0 4px; margin-right: 6px; }
-.following li { display: flex; justify-content: space-between; padding: 3px 0;
+/* 駅名と数字が 1 行に入らないときは、数字を次の行の右へ */
+.following li { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 6px; padding: 3px 0;
   border-top: 1px solid #2a323a; font-variant-numeric: tabular-nums; }
+.following li > span:last-child:not(:first-child) { margin-left: auto; }
+.following li.pass { font-size: 0.8rem; }
+.following li.pass em { font-size: 0.65rem; padding: 0 2px; margin-right: 4px; }
+.following .nums { display: inline-flex; gap: 6px; white-space: nowrap; }
 .est-val { color: var(--est); }
 
-.tunnel { margin: 0; }
-.tunnel > div { display: flex; justify-content: space-between; padding: 3px 0; }
-.tunnel dt { color: var(--muted); }
-.tunnel dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
-.tunnel > div.hide { display: none; }
+.pref { font-size: 0.8rem; color: var(--muted); }
+.pref:empty { display: none; }
+.city { font-size: 1.15rem; font-weight: 700; line-height: 1.3; }
+.tunnel { margin: 8px 0 0; border-top: 1px solid #2a323a; padding-top: 4px; font-size: 0.85rem; }
+/* 短い値は見出しと同じ行、長い値 (次のトンネルなど) は次の行の右へ */
+.tunnel > div { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; column-gap: 6px; padding: 2px 0; }
+.tunnel dt { color: var(--muted); font-size: 0.75rem; }
+.tunnel dd { margin: 0 0 0 auto; text-align: right; font-variant-numeric: tabular-nums; }
+.tunnel.hide, .tunnel > div.hide { display: none; }
 
-footer { display: flex; gap: 10px; margin-top: 6px; }
+/* 種別・路線の選択は 1 行にして、入りきらない分は横に送る (折り返すと下の段がずれる) */
+.line .chips { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.line .chips:empty { display: none; }
+.line .chips > * { flex: none; }
+
+/* 開始・設定は画面の下端に固定する */
+footer { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; display: flex; gap: 10px;
+  max-width: 560px; margin: 0 auto; background: var(--bg); border-top: 1px solid #2a333c;
+  padding: 8px calc(12px + var(--sa-right)) calc(8px + var(--sa-bottom)) calc(12px + var(--sa-left)); }
 footer button { flex: 1; }
 button { font: inherit; padding: 10px; border-radius: 10px; border: 1px solid #3a4550;
   background: var(--card); color: var(--fg); }

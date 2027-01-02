@@ -12,7 +12,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'v47';               // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
+const APP_VERSION = 'v48';              // 設定画面に出す版。sw.js の VERSION と同じ番号にそろえる
 const R_LAT = 110574, R_LON = 111320;   // 1 度あたりの距離 [m] (build_data.py と同じ)
 const CELL = 0.01;                      // 空間索引の格子 [度]
 const DECEL = 0.7;                      // 列車の普通の減速度 [m/s^2] (GPS が途切れたときの停車の推定など)
@@ -199,6 +199,14 @@ async function loadData() {
     const rr = await fetch('data/routes.json');
     if (rr.ok) ROUTES = await rr.json();
   } catch (e) { console.warn('routes.json', e); }
+  try {   // 沿線の市区町村 (無くても動く)。パスの順番で引くので、本数が合わないものは使わない
+    const cr = await fetch('data/cities.json');
+    const cj = cr.ok ? await cr.json() : null;
+    if (cj && cj.paths.length === js.paths.length) {
+      CITIES = cj;
+      $('attrib').textContent += ' / ' + cj.attribution;
+    }
+  } catch (e) { console.warn('cities.json', e); }
   rebuildTypes();
   const sc = js.scale;
   PATHS = js.paths.map((p, pi) => {
@@ -256,6 +264,7 @@ const lineShow = (li) => showLabel(lineLabel(li));
 
 // 運転系統: 種別名 → 停車駅の並び [[路線, 駅名], ...] (data/routes.json、OSM から作成)
 let ROUTES = {};
+let CITIES = null;   // 沿線の市区町村 {names, paths} (cities.json)
 const STATION_POS = new Map();
 
 /** 今の種別が運転系統ならその名前 (京浜東北線・根岸線 など)、そうでなければ null。
@@ -1578,6 +1587,15 @@ function tunnelInfo(nextDist) {
   };
 }
 
+/** パス上の位置の [都道府県名, 市区町村名]。分からなければ null、海峡などでは ['', '海上・海底'] */
+function cityAt(pi, s) {
+  const runs = CITIES && CITIES.paths[pi];   // [開始 m, 番号, 開始 m, 番号, ...]
+  if (!runs || !runs.length) return null;
+  let k = runs[1];
+  for (let i = 2; i < runs.length && runs[i] <= s; i += 2) k = runs[i + 1];
+  return k < 0 ? ['', '海上・海底'] : CITIES.names[k];
+}
+
 // ------------------------------------------------------------ 表示
 const fmtDist = (m) => m >= 1000 ? (m / 1000).toFixed(m >= 10000 ? 1 : 2) + ' km' : Math.round(m) + ' m';
 const fmtClock = (ms) => new Date(ms).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -1588,17 +1606,20 @@ function render() {
   const t = now();
   $('clock').textContent = fmtClock(t);
   // 速度
-  const speedSec = $('speed').parentElement.parentElement;
-  speedSec.classList.toggle('est', S.est);
+  $('speedCard').classList.toggle('est', S.est);
   $('speed').textContent = S.running && (S.lastFixAt || S.est) ? Math.round(S.speed * 3.6) : '--';
-  let status;
-  if (!S.running) status = '停止中';
-  else if (!S.lastFixAt) status = S.lastSeenAt
-    ? `測位待ち… 届いた位置の精度が ±${Math.round(S.acc)} m で粗すぎる（±${ACC_LIMIT} m 以内を待っています）`
-    : '測位待ち… 位置がまだ届きません（屋内では取れないことがあります）';
-  else if (S.est) status = `GPS 途切れ ${Math.round((t - S.lastFixAt) / 1000)} 秒 — ${S.tunRun ? '駅ごとに止まるとみて' : '直前の速度で'}推定中`;
-  else status = `GPS 精度 ±${Math.round(S.acc)} m` + (SIM ? `（模擬走行 ×${SIM_X}）` : '');
+  // 短い状態は速度の下に、長い知らせ (測位待ち) は上の帯に出す。走行中は帯を出さず、段がずれないようにする
+  let status = '', note = '';
+  if (!S.running) note = '停止中';
+  else if (!S.lastFixAt) {
+    note = '測位待ち';
+    status = S.lastSeenAt
+      ? `測位待ち… 届いた位置の精度が ±${Math.round(S.acc)} m で粗すぎる（±${ACC_LIMIT} m 以内を待っています）`
+      : '測位待ち… 位置がまだ届きません（屋内では取れないことがあります）';
+  } else if (S.est) note = `GPS 途切れ ${Math.round((t - S.lastFixAt) / 1000)} 秒\n${S.tunRun ? '駅ごとに止まるとみて' : '直前の速度で'}推定中`;
+  else note = `GPS 精度\n±${Math.round(S.acc)} m` + (SIM ? `\n模擬走行 ×${SIM_X}` : '');
   $('status').textContent = status;
+  $('gpsNote').textContent = note;
 
   // 路線
   const P = PATHS[S.pi];
@@ -1638,7 +1659,8 @@ function render() {
     $('nextEta').textContent = '--';
     $('nextOff').textContent = '';
   }
-  const when = (e) => e == null ? '--' : isStopped() ? `発車後 約${fmtDur(e)}` : fmtClock(t + e * 1000);
+  // 欄が狭いので、通過駅の時刻は分まで
+  const when = (e) => e == null ? '--' : isStopped() ? `発車+${Math.max(1, Math.round(e / 60))}分` : fmtClock(t + e * 1000).slice(0, 5);
   // 実際の順に並べる: 次の停車駅の手前の通過駅 (近い順) を上に小さく、次の停車駅を大きく、その先の停車駅を下に。
   // 縦長にならないように、通過駅は 5 行まで (それより多ければ近い 4 駅と「ほか n 駅を通過」)。
   // その先の停車駅は通過駅と合わせて 4 行まで (通過駅が多いときは次の停車駅が一番下になる)
@@ -1648,7 +1670,7 @@ function render() {
   const passRows = passing.length + (passAll.length > passing.length ? 1 : 0);
   $('passing').innerHTML =
     passing.map((a) => `<li class="pass"><span><em>通過</em>${esc(a.n)}</span>` +
-      `<span>${fmtDist(a.dist)}　${when(passSec(a.dist))}</span></li>`).join('') +
+      `<span class="nums"><span>${fmtDist(a.dist)}</span><span>${when(passSec(a.dist))}</span></span></li>`).join('') +
     (passAll.length > passing.length ? `<li class="pass"><span>… ほか ${passAll.length - passing.length} 駅を通過</span></li>` : '');
   // 2 つ先以降の停車駅は、途中の停車時間が分からないので距離だけ
   $('following').innerHTML =
@@ -1662,16 +1684,22 @@ function render() {
   $('otherRoutes').textContent = others.map((o) =>
     `${o.types.map((c) => typeShort(TT, c)).join('・')} なら ${o.after ? o.after + ' の次は' : '次は'} ${o.n}`).join('\n');
 
+  // 現在地の市区町村 (線路上の位置から引くので、GPS が途切れていても推定した位置で出る)
+  const city = cityAt(S.pi, S.s);
+  $('pref').textContent = city ? city[0] : '';
+  $('city').textContent = city ? city[1] : '--';
+  $('city').classList.toggle('est-val', !!city && S.est);
+
   // トンネル
   const ti = tunnelInfo(ahead.length ? ahead[0].dist : null);
   for (const k of TN_KEYS) $(k).parentElement.classList.toggle('hide', !settings[k]);
-  $('tunnelCard').style.display = TN_KEYS.some((k) => settings[k]) ? '' : 'none';
+  $('tunnelList').classList.toggle('hide', !TN_KEYS.some((k) => settings[k]));
   if (ti) {
     $('tnInside').textContent = ti.inside
-      ? `トンネル内: ${ti.inside.n || '名称不明'}（全長 ${fmtDist(ti.inside.b - ti.inside.a)}）` : '地上';
+      ? `${ti.inside.n || '名称不明'}（全長 ${fmtDist(ti.inside.b - ti.inside.a)}）を走行中` : '外（地上）';
     $('tnExit').textContent = ti.exit != null ? fmtDist(ti.exit) : '--';
     $('tnNext').textContent = ti.next
-      ? `${fmtDist(ti.next.dist)} 先 ${ti.next.tn.n || ''}（${fmtDist(ti.next.tn.b - ti.next.tn.a)}）` : 'なし';
+      ? `${fmtDist(ti.next.dist)} 先${ti.next.tn.n ? ' ' + ti.next.tn.n : ''}（${fmtDist(ti.next.tn.b - ti.next.tn.a)}）` : 'なし';
     $('tnSection').textContent = ahead.length ? `${ti.count} 本・計 ${fmtDist(ti.total)}` : '--';
   } else {
     for (const k of TN_KEYS) $(k).textContent = '--';
@@ -1818,6 +1846,7 @@ function drawChart(t) {
   ctx.textAlign = 'center';
   for (const frac of [0, 0.5, 1]) {
     const lab = frac === 1 ? '現在' : `-${Math.round(sec * (1 - frac))}s`;
+    ctx.textAlign = frac === 1 ? 'right' : 'center';   // 右端の「現在」は欠けないように内側へ
     ctx.fillText(lab, L + (w - L - R) * frac, h - 4);
   }
   // 測位ごとの速度 (細く薄く)
